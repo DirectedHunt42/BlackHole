@@ -1,9 +1,20 @@
---- Black Hole ---
-Black Hole is a lightweight, secure, and offline-first password manager built with simplicity and privacy in mind.
-Your passwords are stored locally, encrypted, and protected by a single master password — nothing ever leaves your system.
+Black Hole
+
+Black Hole is a Windows password manager that keeps password data on your
+device. A master password protects access to the vault, and saved password
+values are encrypted before they are stored.
 
 Features
- - 🔐 Local-Only Encryption — All passwords are encrypted with your master password and stored on your device.
- - 🧠 Master Password System — Set and manage one key to access your vault.
- - 💾 Secure Database — Uses a local database for encrypted storage.
- - 🖼️ Icon Based Account Cards — Accounts are displayed using cards with optional pictures for better accessibility.
+ - Store passwords, usernames, notes, and optional account icons in a local vault.
+ - Search and sort entries, copy credentials in the app, and copy pinned passwords from the Windows tray.
+ - Import and export vault data in several document formats.
+ - Encrypt stored passwords with a master password.
+
+Install
+Download the latest installer from:
+https://sourceforge.net/projects/black-hole-passmang/files/latest/download
+
+Build from source
+1. Clone https://github.com/DirectedHunt42/BlackHole.git
+2. Install Python and Inno Setup 6 or 7.
+3. Run Build.bat. It builds BlackHole.exe and creates Black_hole_setup.exe in Downloads.

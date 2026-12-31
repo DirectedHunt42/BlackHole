@@ -20,7 +20,7 @@ from odf.text import P
 from odf.table import Table, TableRow, TableCell
 from odf.draw import Page, Frame, TextBox, Image
 from odf.style import MasterPage
-from PIL import Image, ImageTk, ImageDraw
+from PIL import Image, ImageTk, ImageDraw, ImageOps
 import urllib
 import urllib.request # Added for potential server calls
 import ctypes
@@ -34,11 +34,16 @@ import darkdetect
 import secrets # Added for password generator
 import string # Added for password generator
 import hashlib # Added for simple key hashing
+if platform.system() != "Windows":
+    raise SystemExit("Black Hole currently supports Windows only.")
+LEGACY_APP_DATA_FOLDER_NAME = "NovaFoundry"
 # Lightweight bootstrap logger used during early startup (before full app logger exists)
 def _bootstrap_log(msg: str):
     try:
         la = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA") or os.path.expanduser("~")
-        logdir = os.path.join(la, "NovaFoundry")
+        app_logdir = os.path.join(la, "BlackHole")
+        legacy_logdir = os.path.join(la, LEGACY_APP_DATA_FOLDER_NAME)
+        logdir = legacy_logdir if not os.path.exists(app_logdir) and os.path.isdir(legacy_logdir) else app_logdir
         os.makedirs(logdir, exist_ok=True)
         logpath = os.path.join(logdir, "BlackHole_debug.log")
         from datetime import datetime
@@ -375,9 +380,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 os.chdir(SCRIPT_DIR)
 # --- App Icon ---
 APP_ICON_PATH = os.path.join(SCRIPT_DIR, "Icons", "BlackHole_Icon.ico")
-APP_ICON_PATH_LINUX = os.path.join(SCRIPT_DIR, "Icons", "BlackHole_Icon.png")
 BLACK_HOLE_LOGO = os.path.join(SCRIPT_DIR, "Icons", "BlackHole_Transparent_Light.png")
-NOVA_FOUNDRY_LOGO = os.path.join(SCRIPT_DIR, "Icons", "Nova_foundry_wide_transparent.png")
 HAWKING_ICON_PATH = os.path.join(SCRIPT_DIR, "Icons", "Hawking_Icon.png")
 FONT_REGULAR = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-Regular.ttf")
 FONT_MEDIUM = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-Medium.ttf")
@@ -397,17 +400,23 @@ if platform.system() == "Windows":
     WM_FONTCHANGE = 0x001D
     ctypes.windll.user32.PostMessageA(HWND_BROADCAST, WM_FONTCHANGE, 0, 0)
 # --- Paths ---
-if platform.system() == "Windows":
-    local_appdata = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
-else:
-    local_appdata = os.path.expanduser("~/.config")
-nova_folder = os.path.join(local_appdata, "NovaFoundry")
-os.makedirs(nova_folder, exist_ok=True)
-stored_icons_path = os.path.join(nova_folder, "StoredIcons")
+local_appdata = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
+if not local_appdata:
+    raise RuntimeError("Windows user application data path is not available.")
+legacy_app_data_dir = os.path.join(local_appdata, LEGACY_APP_DATA_FOLDER_NAME)
+app_data_dir = os.path.join(local_appdata, "BlackHole")
+if not os.path.exists(app_data_dir) and os.path.isdir(legacy_app_data_dir):
+    try:
+        os.rename(legacy_app_data_dir, app_data_dir)
+    except OSError:
+        # Keep the existing data usable if the one-time move cannot complete.
+        app_data_dir = legacy_app_data_dir
+os.makedirs(app_data_dir, exist_ok=True)
+stored_icons_path = os.path.join(app_data_dir, "StoredIcons")
 os.makedirs(stored_icons_path, exist_ok=True)
-settings_path = os.path.join(nova_folder, "settings.json")
-order_path = os.path.join(nova_folder, "order.json")
-pinned_path = os.path.join(nova_folder, "pinned.json")
+settings_path = os.path.join(app_data_dir, "settings.json")
+order_path = os.path.join(app_data_dir, "order.json")
+pinned_path = os.path.join(app_data_dir, "pinned.json")
 # --- Themes ---
 THEMES = {
     "dark": {
@@ -492,38 +501,16 @@ def safe_modal(popup):
     center_popup(popup)
     popup.update_idletasks()
     popup.update()
-    if platform.system() != "Linux":
-        popup.grab_set()
+    popup.grab_set()
 # --- Password Manager App ---
 class PasswordManager(ctk.CTk):
     @staticmethod
     def set_window_icon(window):
-        if platform.system() == "Windows" and os.path.exists(APP_ICON_PATH):
+        if os.path.exists(APP_ICON_PATH):
             try:
                 window.after(250, lambda: window.iconbitmap(APP_ICON_PATH))
             except:
                 pass
-        elif platform.system() == "Linux":
-            icon_path_xbm = os.path.join(SCRIPT_DIR, "Icons", "BlackHole_Icon.xbm")
-            if os.path.exists(icon_path_xbm):
-                try:
-                    window.wm_iconbitmap(icon_path_xbm)
-                except:
-                    pass
-            elif os.path.exists(APP_ICON_PATH_LINUX):
-                try:
-                    img = Image.open(APP_ICON_PATH_LINUX)
-                    import io
-                    output = io.BytesIO()
-                    img.convert("RGBA").save(output, format="PPM")
-                    data = output.getvalue()
-                    window.iconphoto(True, ctk.CTkImage(light_image=img, dark_image=img))
-                except:
-                    pass
-        elif platform.system() == "Darwin":
-            if os.path.exists(APP_ICON_PATH_LINUX):
-                img = Image.open(APP_ICON_PATH_LINUX)
-                window.iconphoto(True, ImageTk.PhotoImage(img))
     def __init__(self):
         super().__init__()
         # load settings first (to get theme preference)
@@ -546,6 +533,7 @@ class PasswordManager(ctk.CTk):
         # Hide main window until auth succeeds
         self.title("Black Hole Password Manager")
         self.geometry("900x560")
+        self.minsize(540, 420)
         PasswordManager.set_window_icon(self)
         self.withdraw()
         # encryption / state
@@ -614,8 +602,6 @@ class PasswordManager(ctk.CTk):
             self.deiconify()
             if platform.system() == "Windows":
                 self.after(250, lambda: self.state('zoomed'))
-            else:
-                self.after(250, lambda: self.attributes('-zoomed', True))
             self.load_cards()
             self.ui_built = True
         # Tray setup
@@ -749,10 +735,7 @@ class PasswordManager(ctk.CTk):
             self._build_ui()
             self.load_cards()
             self.ui_built = True
-        if platform.system() == "Windows":
-            self.after(250, lambda: self.state('zoomed'))
-        else:
-            self.after(250, lambda: self.attributes('-zoomed', True))
+        self.after(250, lambda: self.state('zoomed'))
         self.deiconify()
         self.lift()
     def copy_pinned(self, id_):
@@ -766,16 +749,7 @@ class PasswordManager(ctk.CTk):
                 try:
                     self.clipboard_clear()
                     self.clipboard_append(pwd)
-                    if platform.system() == "Windows":
-                        self.show_balloon("Copied", "Password copied to clipboard!")
-                    else:
-                        # Fallback: show a brief non-blocking in-app label
-                        try:
-                            notif = ctk.CTkLabel(self, text="Password copied to clipboard!", fg_color=ACCENT, text_color=BG)
-                            notif.place(relx=0.5, y=8, anchor="n")
-                            self.after(1800, notif.destroy)
-                        except Exception:
-                            pass
+                    self.show_balloon("Copied", "Password copied to clipboard!")
                 except Exception:
                     pass
     def show_balloon(self, title, msg):
@@ -1418,47 +1392,79 @@ class PasswordManager(ctk.CTk):
             pass
     # --- Build UI ---
     def _build_ui(self):
-        header = ctk.CTkFrame(self, fg_color=BG, height=64)
-        header.pack(fill="x", padx=12, pady=(12,0))
+        header = ctk.CTkFrame(self, fg_color=BG)
+        header.pack(fill="x", padx=16, pady=(14, 0))
+
+        top_row = ctk.CTkFrame(header, fg_color=BG)
+        top_row.pack(fill="x")
         pil_image_bh = Image.open(BLACK_HOLE_WIDE_LOGO)
         bh_width, bh_height = pil_image_bh.size
-        new_width_bh = 200
+        new_width_bh = 144
         new_height_bh = int((new_width_bh / bh_width) * bh_height)
         bh_ctk_image = ctk.CTkImage(
             light_image=pil_image_bh,
             dark_image=pil_image_bh,
             size=(new_width_bh, new_height_bh)
         )
-        bh_label = ctk.CTkLabel(header, image=bh_ctk_image, text="")
-        bh_label.pack(side="left", padx=12, pady=(12, 6))
-        # Search bar
-        search_frame = ctk.CTkFrame(header, fg_color=BG)
-        search_frame.pack(side="left", fill="x", expand=True)
-        search_subframe = ctk.CTkFrame(search_frame, fg_color=BG)
-        search_subframe.pack(pady=16, padx=20, fill="x")
-        search_label = ctk.CTkLabel(search_subframe, text="🔍 Search", font=("Nunito", 12), text_color=TEXT)
-        search_label.pack(side="left", padx=(0, 5))
+        bh_label = ctk.CTkLabel(top_row, image=bh_ctk_image, text="")
+        bh_label.pack(side="left", padx=(2, 12), pady=(2, 6))
+
+        actions = ctk.CTkFrame(top_row, fg_color=BG)
+        actions.pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            actions, text="Add Entry", command=self.create_new_card,
+            fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM,
+            width=98, height=34, font=("Nunito", 12, "bold")
+        ).pack(side="left", padx=4)
+        self.more_actions = ctk.CTkOptionMenu(
+            actions,
+            values=["More", "Import", "Export", "Show Sync Key", "Help", "About"],
+            command=self._handle_more_action,
+            width=108,
+            height=34,
+            font=("Nunito", 12),
+            fg_color=CARD,
+            button_color=ACCENT,
+            button_hover_color=ACCENT_DIM,
+            text_color=TEXT,
+            variable=StringVar(value="More"),
+        )
+        self.more_actions.pack(side="left", padx=4)
+        ctk.CTkButton(
+            actions, text="Settings", command=self.show_settings_popup,
+            fg_color=CARD, text_color=TEXT, hover_color=CARD_HOVER,
+            width=80, height=34, font=("Nunito", 12)
+        ).pack(side="left", padx=4)
+
+        search_subframe = ctk.CTkFrame(header, fg_color=BG)
+        search_subframe.pack(pady=(8, 0), fill="x")
         self.search_var = StringVar()
-        self.search_entry = ctk.CTkEntry(search_subframe, textvariable=self.search_var, placeholder_text="by title")
+        self.search_entry = ctk.CTkEntry(
+            search_subframe,
+            textvariable=self.search_var,
+            placeholder_text="Search entries by title",
+            height=36,
+        )
         self.search_entry.pack(side="left", fill="x", expand=True)
         self.search_timer = None
         self.search_entry.bind("<KeyRelease>", lambda e: self.debounced_search())
-   
-        # Search button
-        self.search_btn = ctk.CTkButton(search_subframe, text="🔎", command=self.load_cards,
-                                         fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=32, font=("Nunito", 12))
-        self.search_btn.pack(side="left", padx=(5, 2))
-   
-        # Clear button
-        self.clear_search_btn = ctk.CTkButton(search_subframe, text="❌", command=self._clear_search,
-                                               fg_color="#ff4d4d", text_color=BG, hover_color="#ff0000", width=32, font=("Nunito", 12))
-        self.clear_search_btn.pack(side="left", padx=(2, 0))
-   
-        self._update_search_buttons()
-        # Sort options
-        sort_frame = ctk.CTkFrame(header, fg_color=BG)
-        sort_frame.pack(side="right", padx=12)
-        ctk.CTkLabel(sort_frame, text="Sort:", font=("Nunito", 12), text_color=TEXT, fg_color=BG).pack(side="left", padx=4)
+
+        self.clear_search_btn = ctk.CTkButton(
+            search_subframe,
+            text="Clear",
+            command=self._clear_search,
+            fg_color=CARD,
+            text_color=TEXT,
+            hover_color=CARD_HOVER,
+            width=58,
+            height=36,
+            font=("Nunito", 11),
+        )
+        self.clear_search_btn.pack(side="left", padx=(6, 12))
+
+        sort_frame = ctk.CTkFrame(search_subframe, fg_color=BG)
+        sort_frame.pack(side="right")
+        ctk.CTkLabel(sort_frame, text="Sort", font=("Nunito", 12), text_color=TEXT).pack(side="left", padx=(4, 6))
         sort_values = ["Default", "Title A-Z", "Title Z-A", "Custom"]
         display_mode = {
             "default": "Default",
@@ -1467,47 +1473,42 @@ class PasswordManager(ctk.CTk):
             "custom": "Custom"
         }.get(self.order_mode, "Default")
         self.sort_var = StringVar(value=display_mode)
-        self.sort_combo = ctk.CTkComboBox(sort_frame, values=sort_values, variable=self.sort_var, width=100, font=("Nunito", 12), command=self._change_sort, state="readonly")
-        self.sort_combo.pack(side="left", padx=4)
+        self.sort_combo = ctk.CTkComboBox(
+            sort_frame,
+            values=sort_values,
+            variable=self.sort_var,
+            width=118,
+            height=36,
+            font=("Nunito", 12),
+            command=self._change_sort,
+            state="readonly",
+        )
+        self.sort_combo.pack(side="left")
         if self.order_mode == "custom":
-            self.edit_order_btn = ctk.CTkButton(sort_frame, text="Edit Order", command=self.edit_custom_order,
-                                                fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=80, font=("Nunito", 12))
-            self.edit_order_btn.pack(side="left", padx=4)
-        settings_btn = ctk.CTkButton(header, text="⚙️", command=self.show_settings_popup, fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        settings_btn.pack(side="right", padx=4)
-        Tooltip(settings_btn, "Settings")
-        add_btn = ctk.CTkButton(header, text="➕", command=self.create_new_card,
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        add_btn.pack(side="right", padx=4)
-        Tooltip(add_btn, "Add New Entry")
-        export_btn = ctk.CTkButton(header, text="📤", command=self.export_popup,
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        export_btn.pack(side="right", padx=4)
-        Tooltip(export_btn, "Export Vault")
-        import_btn = ctk.CTkButton(header, text="📥", command=self.import_popup,
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        import_btn.pack(side="right", padx=4)
-        Tooltip(import_btn, "Import")
-        help_btn = ctk.CTkButton(header, text="❓", command=self.show_help,
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        help_btn.pack(side="right", padx=4)
-        Tooltip(help_btn, "Help")
-        about_btn = ctk.CTkButton(header, text="ℹ️", command=self.show_about,
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        about_btn.pack(side="right", padx=4)
-        Tooltip(about_btn, "About")
-        sync_key_btn = ctk.CTkButton(header, text="🔑", command=self.reshow_sync_key_display_popup,
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        sync_key_btn.pack(side="right", padx=4)
-        Tooltip(sync_key_btn, "Show Sync Key")
-        support_btn = ctk.CTkButton(header, text="💖", command=lambda: webbrowser.open_new("https://novafoundry.ca/support"),
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=12, font=("Nunito", 12))
-        support_btn.pack(side="right", padx=4)
-        Tooltip(support_btn, "Support Nova Foundry")
+            self.edit_order_btn = ctk.CTkButton(
+                sort_frame,
+                text="Edit Order",
+                command=self.edit_custom_order,
+                fg_color=ACCENT,
+                text_color=BG,
+                hover_color=ACCENT_DIM,
+                width=84,
+                height=36,
+                font=("Nunito", 11),
+            )
+            self.edit_order_btn.pack(side="left", padx=(6, 0))
+
+        self._update_search_buttons()
+
         self.cards_frame = ctk.CTkScrollableFrame(self, fg_color=BG, corner_radius=10)
-        self.cards_frame.pack(padx=12, pady=12, fill="both", expand=True)
+        self.cards_frame.pack(padx=16, pady=(12, 16), fill="both", expand=True)
+        self._card_reflow_after = None
+        self._last_card_columns = None
+        self._last_card_width = None
+        self.cards_frame.bind("<Configure>", self._schedule_card_reflow)
+
         # Back to top button
-        self.back_to_top_btn = ctk.CTkButton(self, text="Back to Top", command=self.scroll_to_top, width=140, height=50, fg_color=ACCENT, text_color=BG, font=("Nunito", 14, "bold"), corner_radius=0, border_width=2, border_color=BG)
+        self.back_to_top_btn = ctk.CTkButton(self, text="Back to Top", command=self.scroll_to_top, width=140, height=44, fg_color=ACCENT, text_color=BG, font=("Nunito", 13, "bold"), corner_radius=8, border_width=2, border_color=BG)
         self.back_to_top_btn.place(relx=0.5, rely=1.0, anchor="center") # start below screen
         self.back_to_top_btn.place_forget() # hide initially
         self.after(100, self.check_back_to_top) # start checking scroll position
@@ -1518,6 +1519,43 @@ class PasswordManager(ctk.CTk):
         self.bind("<Down>", lambda e: (self.cards_frame._parent_canvas.yview_scroll(20, "units"), self.check_back_to_top()))
         if self.settings.get("check_updates_on_startup", True):
             self.check_for_update(True)
+
+    def _handle_more_action(self, action):
+        actions = {
+            "Import": self.import_popup,
+            "Export": self.export_popup,
+            "Show Sync Key": self.reshow_sync_key_display_popup,
+            "Help": self.show_help,
+            "About": self.show_about,
+        }
+        if action in actions:
+            actions[action]()
+        self.more_actions.set("More")
+
+    def _card_layout_for_width(self, width):
+        gap = 20
+        min_card_width = 280
+        max_card_width = 360
+        available_width = max(min_card_width, width - 20)
+        columns = max(1, min(6, (available_width + gap) // (min_card_width + gap)))
+        card_width = min(max_card_width, (available_width - gap * (columns - 1)) // columns)
+        return int(columns), int(max(min_card_width, card_width))
+
+    def _schedule_card_reflow(self, _event=None):
+        if self._card_reflow_after is not None:
+            self.after_cancel(self._card_reflow_after)
+        self._card_reflow_after = self.after(220, self._reflow_cards_if_needed)
+
+    def _reflow_cards_if_needed(self):
+        self._card_reflow_after = None
+        if not hasattr(self, "cards_frame"):
+            return
+        columns, card_width = self._card_layout_for_width(self.cards_frame.winfo_width())
+        if columns == self._last_card_columns and card_width == self._last_card_width:
+            return
+        current_scroll = self.cards_frame._parent_canvas.yview()[0]
+        self.load_cards()
+        self.cards_frame._parent_canvas.yview_moveto(current_scroll)
     def scroll_to_top(self):
         current = self.cards_frame._parent_canvas.yview()[0]
         def step():
@@ -1845,17 +1883,11 @@ class PasswordManager(ctk.CTk):
         frame.pack(padx=20, pady=8, fill="both", expand=False)
         launch_var = ctk.CTkSwitch(frame, text="Launch with Windows")
         launch_var.pack(pady=10, padx=10)
-        if platform.system() != "Windows":
-            launch_var.configure(state="disabled")
-            Tooltip(launch_var, "Launch with Windows is only available on Windows OS")
         if self.settings.get("launch_with_windows", False):
             launch_var.select()
         launch_var.configure(command=lambda: self.toggle_launch(launch_var.get()))
         tray_var = ctk.CTkSwitch(frame, text="Minimize to Tray")
         tray_var.pack(pady=10, padx=10)
-        if platform.system() != "Windows":
-            tray_var.configure(state="disabled")
-            Tooltip(tray_var, "Minimize to Tray is only available on Windows OS")
         if self.settings.get("minimize_to_tray", False):
             tray_var.select()
         tray_var.configure(command=lambda: self.toggle_tray(tray_var.get()))
@@ -1901,8 +1933,6 @@ class PasswordManager(ctk.CTk):
     def toggle_update_check(self, value):
         self.settings["check_updates_on_startup"] = bool(value)
         self._save_settings()
-        if platform.system() != "Windows":
-            return
         reg_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         app_name = "BlackHole"
         if value:
@@ -1933,8 +1963,6 @@ class PasswordManager(ctk.CTk):
         os._exit(1)
     def toggle_startup(self, value):
         """Enable or disable startup registry entry on Windows."""
-        if platform.system() != "Windows":
-            return
         reg_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         app_name = "BlackHole"
         try:
@@ -2068,133 +2096,171 @@ class PasswordManager(ctk.CTk):
         rows = self.c.fetchall() if self.order_mode != "custom" else rows
         all_rows = rows # Store original rows before filtering
         if search_term:
-            rows = [r for r in rows if search_term in r[1].lower()]
-        match(self.winfo_screenwidth()):
-            case _ if self.winfo_screenwidth() >= 2200:
-                num_columns = 6
-            case _ if self.winfo_screenwidth() >= 1900:
-                num_columns = 5
-            case _ if self.winfo_screenwidth() >= 1500:
-                num_columns = 4
-            case _ if self.winfo_screenwidth() >= 1200:
-                num_columns = 3
-            case _ if self.winfo_screenwidth() >= 800:
-                num_columns = 2
-            case _:
-                num_columns = 1
-        self.cards_frame.grid_columnconfigure(tuple(range(num_columns)), weight=1)
-   
+            rows = [r for r in rows if search_term in str(r[1] or "").lower()]
+        viewport_width = self.cards_frame.winfo_width()
+        if viewport_width <= 1:
+            viewport_width = max(540, self.winfo_width() - 32)
+        num_columns, card_width = self._card_layout_for_width(viewport_width)
+        self._last_card_columns = num_columns
+        self._last_card_width = card_width
+        for col in range(6):
+            self.cards_frame.grid_columnconfigure(col, weight=1 if col < num_columns else 0, minsize=0)
+
         # Show appropriate message if empty
         if not rows:
             no_results_frame = ctk.CTkFrame(self.cards_frame, fg_color=BG)
             no_results_frame.grid(row=0, column=0, columnspan=num_columns, sticky="nsew", padx=20, pady=40)
-       
+
             if not all_rows:
                 # Database is completely empty
-                ctk.CTkLabel(no_results_frame, text="No passwords yet", font=("Nunito", 16, "bold"), text_color=ACCENT_DIM).pack(pady=20)
-                ctk.CTkLabel(no_results_frame, text="Click the ➕ button to add your first entry", font=("Nunito", 12), text_color=ACCENT_DIM).pack()
+                ctk.CTkLabel(no_results_frame, text="Your vault is empty", font=("Nunito", 16, "bold"), text_color=ACCENT_DIM).pack(pady=(20, 8))
+                ctk.CTkLabel(no_results_frame, text="Choose Add Entry to save your first login.", font=("Nunito", 12), text_color=ACCENT_DIM).pack()
             else:
                 # Database has entries but search returned no results
                 ctk.CTkLabel(no_results_frame, text="No results found", font=("Nunito", 16, "bold"), text_color=ACCENT_DIM).pack(pady=20)
                 ctk.CTkLabel(no_results_frame, text="Try adjusting your search", font=("Nunito", 12), text_color=ACCENT_DIM).pack()
             return
-   
+
         for i, row in enumerate(rows):
             id_, title, user, pwd_enc, notes = row
-            shadow_frame = ctk.CTkFrame(self.cards_frame, fg_color="gray20", width=360, height=470, border_width=0, corner_radius=0)
-            row_num = i // num_columns
-            col = i % num_columns
-            shadow_frame.grid(row=row_num, column=col, padx=10, pady=10, sticky="n")
-            card = ctk.CTkFrame(shadow_frame, fg_color=CARD, corner_radius=0, width=360, height=450, border_width=0)
-            card.grid(padx=8, pady=8, sticky="nsew") # Use grid with padding for shadow effect
-            shadow_frame.grid_columnconfigure(0, weight=1)
-            shadow_frame.grid_rowconfigure(0, weight=1)
-            image_frame = ctk.CTkFrame(card, height=350, fg_color="transparent", corner_radius=0)
-            image_frame.pack(fill="x", expand=False)
-            # Search for icon by file name
-            icon_path = None
-            for ext in ['.png', '.jpg', '.jpeg']:
-                possible_path = os.path.join(stored_icons_path, f"{id_}{ext}")
-                if os.path.exists(possible_path):
-                    icon_path = possible_path
-                    break
+            title = title or "(No title)"
+            icon_path = next(
+                (
+                    os.path.join(stored_icons_path, f"{id_}{ext}")
+                    for ext in (".png", ".jpg", ".jpeg")
+                    if os.path.exists(os.path.join(stored_icons_path, f"{id_}{ext}"))
+                ),
+                None,
+            )
+            pil_img = None
             if icon_path:
                 try:
                     pil_img = Image.open(icon_path)
-                    ctk_img = ctk.CTkImage(light_image=pil_img, size=(350, 350))
-                    image_label = ctk.CTkLabel(image_frame, image=ctk_img, text="")
-                    image_label.pack(expand=True, fill="both")
-                except:
-                    pass
-            bottom_frame = ctk.CTkFrame(card, height=150, fg_color=CARD)
-            bottom_frame.pack(fill="x", expand=True)
-            left = ctk.CTkFrame(bottom_frame, fg_color=CARD, corner_radius=0)
-            left.pack(side="left", fill="both", expand=True, padx=4, pady=4)
-            title_label = ctk.CTkLabel(left, text=title or "(No title)", anchor="w",
-                        font=("Nunito", 14, "bold"), text_color=TEXT, fg_color=CARD, width=50, wraplength=200) # Increased font size
-            title_label.pack(anchor="w")
+                except Exception:
+                    pil_img = None
+
+            image_size = min(240, card_width - 28) if pil_img else 0
+            shadow_frame = ctk.CTkFrame(
+                self.cards_frame,
+                fg_color=CARD_HOVER,
+                width=card_width,
+                border_width=0,
+                corner_radius=10,
+            )
+            row_num = i // num_columns
+            col = i % num_columns
+            shadow_frame.grid(row=row_num, column=col, padx=8, pady=8, sticky="nsew")
+            card = ctk.CTkFrame(
+                shadow_frame,
+                fg_color=CARD,
+                corner_radius=8,
+                width=card_width - 2,
+                border_width=0,
+            )
+            card.grid(padx=1, pady=1, sticky="nsew")
+            shadow_frame.grid_columnconfigure(0, weight=1)
+            shadow_frame.grid_rowconfigure(0, weight=1)
+
+            if pil_img:
+                image_frame = ctk.CTkFrame(card, height=image_size, fg_color="transparent", corner_radius=0)
+                image_frame.pack(fill="x", expand=False, padx=6, pady=(6, 0))
+                image_frame.pack_propagate(False)
+                ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(image_size, image_size))
+                image_label = ctk.CTkLabel(image_frame, image=ctk_img, text="")
+                image_label.pack(expand=True, fill="both")
+
+            bottom_frame = ctk.CTkFrame(card, fg_color=CARD, corner_radius=0)
+            bottom_frame.pack(fill="both", expand=True, padx=10, pady=(8, 10))
+            title_label = ctk.CTkLabel(
+                bottom_frame,
+                text=title,
+                anchor="w",
+                font=("Nunito", 14, "bold"),
+                text_color=TEXT,
+                fg_color=CARD,
+                wraplength=card_width - 44,
+            )
+            title_label.pack(fill="x", pady=(0, 4))
+
             def copy_text(text, msg="Copied to clipboard!"):
                 if text:
                     self.clipboard_clear()
                     self.clipboard_append(text)
                     messagebox.showinfo("Copied", msg)
-            # Username with outline and copy symbol
-            user_frame = ctk.CTkFrame(left, fg_color=CARD, border_width=2, border_color=CARD_HOVER, corner_radius=4, height=30)
-            user_frame.pack(fill="x", pady=2)
-            user_label = ctk.CTkLabel(user_frame, text=f"🗐 User: {user or ''}", anchor="w",
-                                    text_color=ACCENT_DIM, font=("Nunito", 12), width=50, wraplength=200, height=10, cursor="hand2") # Increased font size
-            user_frame.pack_propagate(0)
-            user_label.pack(side="left", padx=4)
+
+            user_label = ctk.CTkLabel(
+                bottom_frame,
+                text=f"Username  {user or ''}",
+                anchor="w",
+                text_color=ACCENT_DIM,
+                font=("Nunito", 11),
+                wraplength=card_width - 44,
+                cursor="hand2",
+            )
+            user_label.pack(fill="x", pady=2)
             user_label.bind("<Button-1>", lambda e, u=user: copy_text(u, "Username copied!"))
-            # Password with outline and copy symbol
-            pwd_frame = ctk.CTkFrame(left, fg_color=CARD, border_width=2, border_color=CARD_HOVER, corner_radius=4, height=30)
-            pwd_frame.pack(fill="x", pady=2)
-            pwd_var = StringVar(value="********")
-            # Note: pwd_label now holds the reference to the CTkLabel object
-            pwd_label = ctk.CTkLabel(pwd_frame, text=f"🗐 Password: {pwd_var.get()}", anchor="w",
-                                    text_color=TEXT, font=("Nunito", 12), width=50, wraplength=200, height=10, cursor="hand2") # Increased font size
-            pwd_frame.pack_propagate(0)
-            pwd_label.pack(side="left", padx=4)
-            is_shown = [False]
+
+            password_label = ctk.CTkLabel(
+                bottom_frame,
+                text="Password  ********",
+                anchor="w",
+                text_color=TEXT,
+                font=("Nunito", 11),
+                wraplength=card_width - 44,
+                cursor="hand2",
+            )
+            password_label.pack(fill="x", pady=2)
+
             def copy_password(enc):
                 pwd = self.fernet.decrypt(enc.encode()).decode() if enc else ""
                 copy_text(pwd, "Password copied!")
-            pwd_label.bind("<Button-1>", lambda e, enc=pwd_enc: copy_password(enc))
-            right = ctk.CTkFrame(bottom_frame, fg_color=CARD, corner_radius=0, height=150)
-            right.pack(side="right", padx=4, pady=4)
-            righter = ctk.CTkFrame(right, fg_color=CARD, corner_radius=0)
-            righter.pack(side="right", padx=4, pady=0)
-            # FIX: Added 'label' parameter to accept the CTkLabel object
-            def toggle_show(enc, var, label, shown):
-                if not shown[0]:
-                    pwd = self.fernet.decrypt(enc.encode()).decode() if enc else ""
-                    var.set(pwd)
-                    label.configure(text=f"🗐 Password: {pwd}")
-                    shown[0] = True
-                else:
-                    var.set("********")
-                    label.configure(text=f"🗐 Password: ********")
+
+            password_label.bind("<Button-1>", lambda e, enc=pwd_enc: copy_password(enc))
+            is_shown = [False]
+
+            def toggle_password(enc, label, shown):
+                if shown[0]:
+                    label.configure(text="Password  ********")
                     shown[0] = False
-            
-            # FIX: Use lambda to pass the necessary arguments, including the pwd_label object
-            ctk.CTkButton(right, text="Show",
-                        command=lambda enc=pwd_enc, v=pwd_var, l=pwd_label, s=is_shown: toggle_show(enc, v, l, s),
-                        width=50, fg_color=ACCENT, text_color=BG, font=("Nunito", 10), height=40).pack(pady=2) # Increased font size
-            ctk.CTkButton(right, text="Edit", command=lambda id=id_: self.edit_card_popup(id), width=50, font=("Nunito", 10), height=40).pack(pady=2) # Increased font size
+                    return
+                password = self.fernet.decrypt(enc.encode()).decode() if enc else ""
+                label.configure(text=f"Password  {password or '(empty)'}")
+                shown[0] = True
+
+            button_frame = ctk.CTkFrame(bottom_frame, fg_color=CARD)
+            button_frame.pack(fill="x", pady=(6, 0))
+            button_width = max(48, (card_width - 48) // 4)
+            for button_col in range(4):
+                button_frame.grid_columnconfigure(button_col, weight=1)
             def show_notes(n=notes):
-                messagebox.showinfo("Notes", n or "No notes")
-            ctk.CTkButton(righter, text="Notes", command=lambda n=notes: show_notes(n), width=50, font=("Nunito", 10), height=40).pack(pady=2) # Added Notes button
-            ctk.CTkButton(righter, text="Delete", command=lambda id=id_: self.delete_card(id), width=50,
-                        fg_color="#7a2d2d", font=("Nunito", 10), height=40).pack(pady=2) # Increased font size
+                messagebox.showinfo("Notes", n or "No notes", parent=self)
+
+            buttons = [
+                ("Show", lambda enc=pwd_enc, label=password_label, shown=is_shown: toggle_password(enc, label, shown), ACCENT, BG),
+                ("Edit", lambda entry_id=id_: self.edit_card_popup(entry_id), None, None),
+                ("Notes", lambda entry_notes=notes: show_notes(entry_notes), None, None),
+                ("Delete", lambda entry_id=id_: self.delete_card(entry_id), "#7a2d2d", BG),
+            ]
+            for button_col, (label, command, fg_color, text_color) in enumerate(buttons):
+                options = {"fg_color": fg_color} if fg_color else {}
+                if text_color:
+                    options["text_color"] = text_color
+                ctk.CTkButton(
+                    button_frame,
+                    text=label,
+                    command=command,
+                    width=button_width,
+                    height=30,
+                    font=("Nunito", 10),
+                    **options,
+                ).grid(row=0, column=button_col, sticky="ew", padx=2)
     # --- Search Helper Methods ---
     def _update_search_buttons(self):
         """Show/hide search and clear buttons based on search text"""
         has_text = bool(self.search_var.get().strip())
-        if has_text:
-            self.search_btn.pack(side="left", padx=(5, 2))
-            self.clear_search_btn.pack(side="left", padx=(2, 0))
-        else:
-            self.search_btn.pack_forget()
+        if has_text and not self.clear_search_btn.winfo_manager():
+            self.clear_search_btn.pack(side="left", padx=(6, 12))
+        elif not has_text and self.clear_search_btn.winfo_manager():
             self.clear_search_btn.pack_forget()
     def _clear_search(self):
         """Clear the search entry and reload cards"""
@@ -2290,12 +2356,21 @@ class PasswordManager(ctk.CTk):
         notes_var = StringVar(value=notes)
         ctk.CTkEntry(popup, textvariable=notes_var, width=420).pack(padx=20, pady=(4,12))
         ctk.CTkLabel(popup, text="Icon", text_color=ACCENT_DIM, fg_color=BG).pack(anchor="w", padx=20)
-        new_icon_path = None
         def upload_icon():
-            file = filedialog.askopenfilename(filetypes=[("Images", "*.png *.jpg *.jpeg *.ico")])
+            image_patterns = " ".join(f"*{extension}" for extension in sorted(Image.registered_extensions()))
+            file = filedialog.askopenfilename(
+                filetypes=[("Supported image files", image_patterns), ("All files", "*.*")],
+                parent=popup,
+            )
             if not file:
                 return
-            original_img = Image.open(file)
+            try:
+                with Image.open(file) as source_image:
+                    source_image.seek(0)
+                    original_img = ImageOps.exif_transpose(source_image).convert("RGBA")
+            except Exception as e:
+                messagebox.showerror("Image could not be opened", str(e), parent=popup)
+                return
             editor_popup = ctk.CTkToplevel(popup) # 'popup' is the edit_card_popup window
             editor_popup.title("Crop and Zoom Image")
             editor_popup.configure(fg_color=BG)
@@ -2304,7 +2379,8 @@ class PasswordManager(ctk.CTk):
           
             canvas_size = 350
             center = canvas_size / 2
-            zoom_level = 1.0
+            fit_zoom = min(1.0, canvas_size / max(original_img.size))
+            zoom_level = fit_zoom
             image_x = center
             image_y = center
             photo = None # To keep reference
@@ -2334,7 +2410,7 @@ class PasswordManager(ctk.CTk):
                 nonlocal zoom_level, image_x, image_y
                 old_zoom = zoom_level
                 zoom_level *= scale
-                zoom_level = max(0.1, zoom_level)
+                zoom_level = max(0.01, zoom_level)
                 image_x = mx - (mx - image_x) * (zoom_level / old_zoom)
                 image_y = my - (my - image_y) * (zoom_level / old_zoom)
                 display_image()
@@ -2368,7 +2444,7 @@ class PasswordManager(ctk.CTk):
           
             def reset_zoom():
                 nonlocal zoom_level, image_x, image_y
-                zoom_level = 1.0
+                zoom_level = fit_zoom
                 image_x = center
                 image_y = center
                 display_image()
@@ -2406,18 +2482,13 @@ class PasswordManager(ctk.CTk):
                 final_img = Image.new("RGBA", (canvas_size, canvas_size), (0, 0, 0, 0))
                 final_img.paste(resized_cropped, (int(pos_left_in_canvas), int(pos_top_in_canvas)))
                 final_img = final_img.resize((350, 350), Image.LANCZOS) # Ensure final size
-                orig_ext = os.path.splitext(file)[1].lower()
-                if orig_ext == '.ico':
-                    orig_ext = '.png'
-                dest = os.path.join(stored_icons_path, f"{id_}{orig_ext}")
-                format_to_save = 'JPEG' if orig_ext in ('.jpg', '.jpeg') else 'PNG'
-                final_img.save(dest, format=format_to_save)
+                dest = os.path.join(stored_icons_path, f"{id_}.png")
+                final_img.save(dest, format="PNG")
                 # Remove old icons with different extensions
-                for other_ext in ['.png', '.jpg', '.jpeg']:
-                    if other_ext != orig_ext:
-                        old_path = os.path.join(stored_icons_path, f"{id_}{other_ext}")
-                        if os.path.exists(old_path):
-                            os.remove(old_path)
+                for other_ext in (".jpg", ".jpeg"):
+                    old_path = os.path.join(stored_icons_path, f"{id_}{other_ext}")
+                    if os.path.exists(old_path):
+                        os.remove(old_path)
                 messagebox.showinfo("Success", "Image cropped, resized, and saved!", parent=editor_popup)
                 editor_popup.destroy()
           
@@ -2436,16 +2507,6 @@ class PasswordManager(ctk.CTk):
             pinned_var.select()
         def save_card():
             enc_pwd = self.fernet.encrypt(pwd_var.get().encode()).decode() if pwd_var.get() else ""
-            # If new icon was uploaded, remove old icon file
-            if new_icon_path:
-                # Remove old icons with different extensions
-                for ext in ['.png', '.jpg', '.jpeg']:
-                    old_path = os.path.join(stored_icons_path, f"{id_}{ext}")
-                    if os.path.exists(old_path) and old_path != new_icon_path:
-                        try:
-                            os.remove(old_path)
-                        except:
-                            pass
             self.c.execute("UPDATE passwords SET title=?, username=?, password=?, notes=? WHERE id=?",
                            (title_var.get(), user_var.get(), enc_pwd, notes_var.get(), id_))
             self.conn.commit()
@@ -2859,11 +2920,12 @@ class PasswordManager(ctk.CTk):
         popup = ctk.CTkToplevel(self)
         popup.title("About Black Hole")
         popup.configure(fg_color=BG)
-        popup.resizable(False, False)
+        popup.geometry("520x430")
+        popup.minsize(420, 360)
         PasswordManager.set_window_icon(popup)
         pil_image_bh = Image.open(BLACK_HOLE_WIDE_LOGO)
         bh_width, bh_height = pil_image_bh.size
-        new_width_bh = 200
+        new_width_bh = 168
         new_height_bh = int((new_width_bh / bh_width) * bh_height)
         bh_ctk_image = ctk.CTkImage(
             light_image=pil_image_bh,
@@ -2871,21 +2933,10 @@ class PasswordManager(ctk.CTk):
             size=(new_width_bh, new_height_bh)
         )
         bh_label = ctk.CTkLabel(popup, image=bh_ctk_image, text="")
-        bh_label.pack(pady=(12, 6))
-        pil_image_nf = Image.open(NOVA_FOUNDRY_LOGO)
-        nf_width, nf_height = pil_image_nf.size
-        new_width_nf = 100
-        new_height_nf = int((new_width_nf / nf_width) * nf_height)
-        nf_ctk_image = ctk.CTkImage(
-            light_image=pil_image_nf,
-            dark_image=pil_image_nf,
-            size=(new_width_nf, new_height_nf)
-        )
-        nf_label = ctk.CTkLabel(popup, image=nf_ctk_image, text="")
-        nf_label.pack(pady=(0, 12))
+        bh_label.pack(pady=(16, 6))
         ctk.CTkLabel(popup, text="Black Hole Password Manager", font=("Nunito", 16, "bold"),
                     text_color=TEXT, fg_color=BG).pack(pady=(12, 6))
-        ctk.CTkLabel(popup, text=f"Version {VERSION}\n\n",
+        ctk.CTkLabel(popup, text=f"Version {VERSION}",
                     text_color=ACCENT_DIM, fg_color=BG).pack(pady=(0, 12))
         try:
             with open(LICENSE_TEXT, 'r', encoding='utf-8') as f:
@@ -2894,26 +2945,14 @@ class PasswordManager(ctk.CTk):
             print(f"Error loading license file: {e}")
             license_content = "Could not load license information."
         license_box = ctk.CTkTextbox(popup,
-                                    width=480,
-                                    height=250,
+                                    width=460,
+                                    height=190,
                                     text_color=TEXT,
                                     fg_color=BG,
                                     wrap="word")
         license_box.insert("1.0", license_content)
         license_box.configure(state="disabled")
-        license_box.pack(padx=20, pady=(0, 12))
-        support_link = ctk.CTkLabel(popup, text="Support Nova Foundry", font=("Nunito", 12, "underline"),
-                                    text_color=ACCENT, fg_color=BG, cursor="hand2")
-        support_link.pack(pady=(0, 12))
-        official_link = ctk.CTkLabel(popup, text="Visit Official Website", font=("Nunito", 12, "underline"),
-                                    text_color=ACCENT, fg_color=BG, cursor="hand2")
-        official_link.pack(pady=(0, 12))
-        def open_official_link(event):
-            webbrowser.open_new("https://novafoundry.ca")
-        def open_support_link(event):
-            webbrowser.open_new("https://novafoundry.ca/support")
-        support_link.bind("<Button-1>", open_support_link)
-        official_link.bind("<Button-1>", open_official_link)
+        license_box.pack(padx=20, pady=(0, 10), fill="both", expand=True)
         ctk.CTkButton(popup, text="OK", command=lambda: (popup.grab_release(), popup.destroy()),
                     fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=120).pack(pady=(0, 12))
         safe_modal(popup)
@@ -2924,7 +2963,7 @@ class PasswordManager(ctk.CTk):
         if not self._verify_master_password():
             return
         self.conn.close()
-        shutil.rmtree(nova_folder)
+        shutil.rmtree(app_data_dir)
         messagebox.showinfo("Reset Complete", "App reset. Restart the application.")
         self.destroy()
         sys.exit()
@@ -2962,16 +3001,9 @@ class PasswordManager(ctk.CTk):
             def version_to_tuple(v):
                 return tuple(map(int, v.strip("v").split(".")))
             if version_to_tuple(new_ver) > version_to_tuple(current_ver):
-                message = f"A new version ({new_ver}) is available."
-                if platform.system() == "Windows":
-                    message += " Do you want to download and install it?"
-                else:
-                    message += " Do you want to open the releases page?"
+                message = f"A new version ({new_ver}) is available. Do you want to download and install it?"
                 if messagebox.askyesno("Update Available", message):
-                    if platform.system() == "Windows":
-                        self.download_and_install(data)
-                    else:
-                        webbrowser.open_new("https://github.com/DirectedHunt42/BlackHole/releases")
+                    self.download_and_install(data)
             else:
                 if (auto_check == False):
                     messagebox.showinfo("No Update", "You are using the latest version.")

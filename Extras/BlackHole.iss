@@ -4,11 +4,12 @@
 
 #define MyAppName "Black Hole"
 #define MyAppVersion "1.12.1"
-#define MyAppPublisher "Nova Foundry"
-#define MyAppURL "https://novafoundry.ca"
+#define MyAppPublisher "Black Hole"
+#define MyAppURL "https://github.com/DirectedHunt42/BlackHole"
 #define MyAppExeName "BlackHole.exe"
 
 [Setup]
+SourceDir=.
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
 ; (To generate a new GUID, click Tools | Generate GUID inside the IDE.)
 AppId={{CCBF7A3A-4DF6-4490-879F-9F995C907FA1}
@@ -30,13 +31,12 @@ ArchitecturesAllowed=x64compatible
 ; the 64-bit view of the registry.
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
-LicenseFile=C:\Users\jackp\Downloads\BlackHole\LICENSE.txt
+LicenseFile=LICENSE.txt
 ; Uncomment the following line to run in non administrative install mode (install for current user only).
 ;PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-OutputDir=C:\Users\jackp\Downloads
 OutputBaseFilename=Black_hole_setup
-SetupIconFile=C:\Users\jackp\Downloads\Black Hole Installer.ico
+SetupIconFile=Black Hole Installer.ico
 SolidCompression=yes
 WizardStyle=modern dynamic
 
@@ -47,8 +47,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "C:\Users\jackp\Downloads\BlackHole\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "C:\Users\jackp\Downloads\BlackHole\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "BlackHole.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "Fonts\*"; DestDir: "{app}\Fonts"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "Icons\*"; DestDir: "{app}\Icons"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
 
 [Icons]

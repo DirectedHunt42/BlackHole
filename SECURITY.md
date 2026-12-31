@@ -17,9 +17,9 @@ To stay secure, please always update to the latest release as soon as possible.
 
 If you discover a security vulnerability in this project, please **do not open a public issue**.
 
-Instead, report it responsibly by contacting:
+Instead, report it privately through GitHub:
 
-📧 **security@novafoundry.ca**
+[Report a vulnerability](https://github.com/DirectedHunt42/BlackHole/security/advisories/new)
 
 Please include the following details in your report:
 
