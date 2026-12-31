@@ -12,6 +12,22 @@ values are encrypted before they are stored.
 - Import and export vault data in several document formats.
 - Encrypt stored passwords with a master password.
 
+## Security and storage
+
+Password values in the vault database are encrypted. Entry titles, usernames,
+notes, and other database metadata are not encrypted, so protect the database
+file and any backups. Files created by the export tools contain readable
+passwords. The app clears a copied value from the clipboard after 30 seconds
+when it is still the value Black Hole copied.
+
+## Use in Visual Studio Code
+
+Open the repository folder in VS Code. Use **Run and Debug** and select
+**Black Hole (source)** to run the Python app. VS Code creates a local `.venv`
+and installs `Requirements.txt` the first time. To create the Windows
+installer, run **Terminal → Run Task → Black Hole: Build installer**; the
+installer is placed in your Downloads folder.
+
 ## Install
 
 Download the latest [Black Hole installer](https://sourceforge.net/projects/black-hole-passmang/files/latest/download)

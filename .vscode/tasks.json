@@ -1,0 +1,42 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Black Hole: Prepare source environment",
+      "type": "shell",
+      "command": "$python = '.\\.venv\\Scripts\\python.exe'; if (-not (Test-Path $python)) { py -3 -m venv .venv; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; $hash = (Get-FileHash Requirements.txt).Hash; $marker = '.venv\\requirements.sha256'; if (-not (Test-Path $marker) -or (Get-Content $marker -Raw).Trim() -ne $hash) { & $python -m pip install -r Requirements.txt; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Set-Content -Path $marker -Value $hash -NoNewline }; exit 0",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Black Hole: Run from source",
+      "type": "process",
+      "command": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "args": [
+        "${workspaceFolder}\\BlackHole.py"
+      ],
+      "dependsOn": "Black Hole: Prepare source environment",
+      "dependsOrder": "sequence",
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Black Hole: Build installer",
+      "type": "process",
+      "command": "${workspaceFolder}\\Build.bat",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

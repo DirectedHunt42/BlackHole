@@ -23,6 +23,9 @@ from odf.style import MasterPage
 from PIL import Image, ImageTk, ImageDraw, ImageOps
 import urllib
 import urllib.request # Added for potential server calls
+from urllib.parse import urlsplit
+import tempfile
+import time
 import ctypes
 import queue
 import openpyxl
@@ -420,21 +423,21 @@ pinned_path = os.path.join(app_data_dir, "pinned.json")
 # --- Themes ---
 THEMES = {
     "dark": {
-        "BG": "#05050a",
-        "CARD": "#0b0b0f",
-        "CARD_HOVER": "#111327",
-        "ACCENT": "#47a3ff",
-        "ACCENT_DIM": "#2b6f9f",
-        "TEXT": "#e6eef8",
+        "BG": "#0b1020",
+        "CARD": "#141c2f",
+        "CARD_HOVER": "#1b2740",
+        "ACCENT": "#67d5c5",
+        "ACCENT_DIM": "#42a99a",
+        "TEXT": "#f1f5f9",
         "BLACK_HOLE_WIDE_LOGO": os.path.join(SCRIPT_DIR, "Icons", "BlackHole_Transparent_Wide.png"),
     },
     "light": {
-        "BG": "#f5f5f5",
+        "BG": "#f3f6fb",
         "CARD": "#ffffff",
-        "CARD_HOVER": "#efefef",
-        "ACCENT": "#0066cc",
-        "ACCENT_DIM": "#6699cc",
-        "TEXT": "#1a1a1a",
+        "CARD_HOVER": "#e8eef7",
+        "ACCENT": "#176b87",
+        "ACCENT_DIM": "#145368",
+        "TEXT": "#172033",
         "BLACK_HOLE_WIDE_LOGO": os.path.join(SCRIPT_DIR, "Icons", "BlackHole_Transparent_Wide_Dark.png"),
     }
 }
@@ -537,7 +540,7 @@ class PasswordManager(ctk.CTk):
         PasswordManager.set_window_icon(self)
         self.withdraw()
         # encryption / state
-        self.master_password = None
+        self._clipboard_clear_after = None
         self.fernet = None
         self.salt = None
         self.db_path = None
@@ -738,6 +741,31 @@ class PasswordManager(ctk.CTk):
         self.after(250, lambda: self.state('zoomed'))
         self.deiconify()
         self.lift()
+
+    def _copy_to_clipboard(self, value):
+        value = str(value)
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            if self._clipboard_clear_after is not None:
+                try:
+                    self.after_cancel(self._clipboard_clear_after)
+                except Exception:
+                    pass
+
+            def clear_if_unchanged():
+                self._clipboard_clear_after = None
+                try:
+                    if self.clipboard_get() == value:
+                        self.clipboard_clear()
+                except Exception:
+                    pass
+
+            self._clipboard_clear_after = self.after(30_000, clear_if_unchanged)
+            return True
+        except Exception:
+            return False
+
     def copy_pinned(self, id_):
         # Use master-password verification and show icon in the modal when copying from tray
         if self._verify_master_password(icon_id=id_):
@@ -747,8 +775,7 @@ class PasswordManager(ctk.CTk):
                 pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
                 # Copy silently and show non-blocking notification
                 try:
-                    self.clipboard_clear()
-                    self.clipboard_append(pwd)
+                    self._copy_to_clipboard(pwd)
                     self.show_balloon("Copied", "Password copied to clipboard!")
                 except Exception:
                     pass
@@ -879,12 +906,15 @@ class PasswordManager(ctk.CTk):
         frame = ctk.CTkFrame(popup, fg_color=CARD, corner_radius=8)
         frame.pack(padx=20, pady=8, fill="both", expand=False)
         sync_var = StringVar()
-        sync_entry = ctk.CTkEntry(frame, placeholder_text="Sync Key (base64)",
+        sync_entry = ctk.CTkEntry(frame, placeholder_text="Sync Key",
                                   textvariable=sync_var, width=360, justify="center")
         sync_entry.pack(padx=12, pady=(12,6))
         def submit():
             try:
-                self.salt = urlsafe_b64decode(sync_var.get())
+                decoded_salt = urlsafe_b64decode(sync_var.get())
+                if len(decoded_salt) != 16:
+                    raise ValueError("The sync key must contain a 16-byte salt.")
+                self.salt = decoded_salt
                 closed_by_user["val"] = False
                 popup.grab_release()
                 popup.destroy()
@@ -920,8 +950,7 @@ class PasswordManager(ctk.CTk):
         key_entry = ctk.CTkEntry(frame, textvariable=key_var, width=360, justify="center", state="readonly")
         key_entry.pack(padx=12, pady=(12,6))
         def copy_key():
-            self.clipboard_clear()
-            self.clipboard_append(sync_key)
+            self._copy_to_clipboard(sync_key)
             messagebox.showinfo("Copied", "Sync key copied to clipboard!", parent=popup)
         ctk.CTkButton(frame, text="Copy to Clipboard", command=copy_key,
                        fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM).pack(pady=(0,10))
@@ -963,16 +992,6 @@ class PasswordManager(ctk.CTk):
         ctk.CTkButton(frame, text="Show/Hide", width=120,
                        command=toggle_pwd, fg_color=ACCENT, text_color=BG,
                        hover_color=ACCENT_DIM).pack(pady=(0,10))
-        # Optional save path for master pw
-        path_var = StringVar()
-        def browse_path():
-            file_path = filedialog.asksaveasfilename(defaultextension=".txt",
-                                                     filetypes=[("Text files","*.txt")])
-            if file_path:
-                path_var.set(file_path)
-        ctk.CTkButton(frame, text="Select Save Path (optional)", command=browse_path,
-                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM).pack(pady=(0,8))
-        ctk.CTkLabel(frame, textvariable=path_var, text_color=TEXT, fg_color=CARD).pack(pady=(0,8))
         btn_frame = ctk.CTkFrame(popup, fg_color=BG, corner_radius=0)
         btn_frame.pack(pady=(12,12))
         def mark_wrong():
@@ -999,9 +1018,9 @@ class PasswordManager(ctk.CTk):
             shake_animation(0)
         def create_master():
             pwd = pwd_var.get() or ""
-            if not pwd:
+            if len(pwd) < 12:
                 mark_wrong()
-                messagebox.showerror("Error", "Master password required!", parent=popup)
+                messagebox.showerror("Error", "Use a master password with at least 12 characters.", parent=popup)
                 return
             try:
                 self.salt = os.urandom(16)
@@ -1012,19 +1031,10 @@ class PasswordManager(ctk.CTk):
                 self.settings["verification"] = verif_enc
                 self.settings["db_path"] = self.db_path
                 self.settings["master_password_set"] = True
-                self.master_password = pwd
             except Exception as e:
                 mark_wrong()
                 messagebox.showerror("Error", f"Failed to derive key: {e}", parent=popup)
                 return
-            save_path = path_var.get()
-            if save_path:
-                try:
-                    with open(save_path,"w",encoding="utf-8") as f:
-                        f.write(pwd)
-                    messagebox.showinfo("Saved", f"Master password saved to {save_path}", parent=popup)
-                except Exception as e:
-                    messagebox.showwarning("Warning", f"Couldn't save: {e}", parent=popup)
             closed_by_user["val"] = False
             popup.grab_release()
             popup.destroy()
@@ -1108,7 +1118,6 @@ class PasswordManager(ctk.CTk):
                     if verif_dec != "VERIFICATION":
                         raise ValueError("Verification failed")
                 self.fernet = fernet_test
-                self.master_password = pwd
                 closed_by_user["val"] = False
                 popup.grab_release()
                 popup.destroy()
@@ -1232,7 +1241,6 @@ class PasswordManager(ctk.CTk):
                     if verif_dec != "VERIFICATION":
                         raise ValueError("Verification failed")
                 self.fernet = fernet_test
-                self.master_password = pwd
                 self.authenticated = True
                 verified = True
                 closed_by_user["val"] = False
@@ -1418,7 +1426,7 @@ class PasswordManager(ctk.CTk):
         ).pack(side="left", padx=4)
         self.more_actions = ctk.CTkOptionMenu(
             actions,
-            values=["More", "Import", "Export", "Show Sync Key", "Help", "About"],
+            values=["Import", "Export", "Show Sync Key", "Help", "About"],
             command=self._handle_more_action,
             width=108,
             height=34,
@@ -1503,6 +1511,10 @@ class PasswordManager(ctk.CTk):
         self.cards_frame = ctk.CTkScrollableFrame(self, fg_color=BG, corner_radius=10)
         self.cards_frame.pack(padx=16, pady=(12, 16), fill="both", expand=True)
         self._card_reflow_after = None
+        self._cards_scroll_after = None
+        self._cards_scroll_pending_units = 0
+        self._back_to_top_scroll_after = None
+        self._back_to_top_after = None
         self._last_card_columns = None
         self._last_card_width = None
         self.cards_frame.bind("<Configure>", self._schedule_card_reflow)
@@ -1511,12 +1523,24 @@ class PasswordManager(ctk.CTk):
         self.back_to_top_btn = ctk.CTkButton(self, text="Back to Top", command=self.scroll_to_top, width=140, height=44, fg_color=ACCENT, text_color=BG, font=("Nunito", 13, "bold"), corner_radius=8, border_width=2, border_color=BG)
         self.back_to_top_btn.place(relx=0.5, rely=1.0, anchor="center") # start below screen
         self.back_to_top_btn.place_forget() # hide initially
-        self.after(100, self.check_back_to_top) # start checking scroll position
+        canvas = self.cards_frame._parent_canvas
+        # Replace CustomTkinter's one-unit wheel handler with a faster eased scroll.
+        canvas.configure(yscrollincrement=20)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            canvas.unbind(sequence)
+            canvas.bind(sequence, self._on_cards_mousewheel, add="+")
+        self.bind_all("<MouseWheel>", self._on_cards_mousewheel, add="+")
+        self.bind_all("<Button-4>", self._on_cards_mousewheel, add="+")
+        self.bind_all("<Button-5>", self._on_cards_mousewheel, add="+")
+        self.cards_frame._parent_canvas.bind("<ButtonRelease-1>", lambda _e: self.check_back_to_top(), add="+")
+        scrollbar = getattr(self.cards_frame, "_scrollbar", None)
+        if scrollbar is not None:
+            scrollbar.bind("<ButtonRelease-1>", lambda _e: self.check_back_to_top(), add="+")
         # Keyboard bindings for main window
         self.bind("<Control-f>", lambda e: self.search_entry.focus())
         self.bind("<Control-s>", lambda e: self.export_popup())
-        self.bind("<Up>", lambda e: (self.cards_frame._parent_canvas.yview_scroll(-20, "units"), self.check_back_to_top()))
-        self.bind("<Down>", lambda e: (self.cards_frame._parent_canvas.yview_scroll(20, "units"), self.check_back_to_top()))
+        self.bind("<Prior>", lambda e: self._scroll_cards(-1, "pages"))
+        self.bind("<Next>", lambda e: self._scroll_cards(1, "pages"))
         if self.settings.get("check_updates_on_startup", True):
             self.check_for_update(True)
 
@@ -1556,39 +1580,129 @@ class PasswordManager(ctk.CTk):
         current_scroll = self.cards_frame._parent_canvas.yview()[0]
         self.load_cards()
         self.cards_frame._parent_canvas.yview_moveto(current_scroll)
+        self.check_back_to_top()
     def scroll_to_top(self):
-        current = self.cards_frame._parent_canvas.yview()[0]
-        def step():
-            nonlocal current
-            current -= 0.02
-            if current > 0:
-                self.cards_frame._parent_canvas.yview_moveto(current)
-                self.after(30, step)
-            else:
-                self.cards_frame._parent_canvas.yview_moveto(0)
-                self.check_back_to_top()
-        if current > 0:
-            step()
-        else:
+        if self._cards_scroll_after is not None:
+            try:
+                self.after_cancel(self._cards_scroll_after)
+            except Exception:
+                pass
+            self._cards_scroll_after = None
+        if self._back_to_top_scroll_after is not None:
+            try:
+                self.after_cancel(self._back_to_top_scroll_after)
+            except Exception:
+                pass
+            self._back_to_top_scroll_after = None
+        self._cards_scroll_pending_units = 0
+        start = self.cards_frame._parent_canvas.yview()[0]
+        if start <= 0:
             self.check_back_to_top()
+            return
+        started = time.perf_counter()
+
+        def step():
+            progress = min(1.0, (time.perf_counter() - started) / 0.2)
+            eased = 1 - (1 - progress) ** 3
+            self.cards_frame._parent_canvas.yview_moveto(start * (1 - eased))
+            self.check_back_to_top()
+            if progress < 1.0:
+                self._back_to_top_scroll_after = self.after(16, step)
+            else:
+                self._back_to_top_scroll_after = None
+                self.check_back_to_top()
+
+        step()
+
+    def _bind_card_mousewheel(self, widget):
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            widget.bind(sequence, self._on_cards_mousewheel, add="+")
+        for child in widget.winfo_children():
+            self._bind_card_mousewheel(child)
+
+    def _scroll_cards(self, amount, what="units"):
+        distance = self.cards_frame._parent_canvas.winfo_height() * 0.85 if what == "pages" else 48
+        self._animate_cards_scroll_by(amount * distance)
+        return "break"
+
+    def _animate_cards_scroll_by(self, distance):
+        if self._back_to_top_scroll_after is not None:
+            try:
+                self.after_cancel(self._back_to_top_scroll_after)
+            except Exception:
+                pass
+            self._back_to_top_scroll_after = None
+        units = int(round(distance / 20))
+        if units == 0:
+            return
+        self._cards_scroll_pending_units += units
+        if self._cards_scroll_after is not None:
+            return
+
+        def step():
+            self._cards_scroll_after = None
+            pending = self._cards_scroll_pending_units
+            scroll_units = max(-2, min(2, pending))
+            self.cards_frame._parent_canvas.yview_scroll(scroll_units, "units")
+            self._cards_scroll_pending_units -= scroll_units
+            self.check_back_to_top()
+            if self._cards_scroll_pending_units:
+                self._cards_scroll_after = self.after(16, step)
+            else:
+                self._cards_scroll_after = None
+
+        step()
+
+    def _on_cards_mousewheel(self, event):
+        try:
+            if event.widget.winfo_toplevel() is not self:
+                return None
+            left = self.cards_frame.winfo_rootx()
+            top = self.cards_frame.winfo_rooty()
+            right = left + self.cards_frame.winfo_width()
+            bottom = top + self.cards_frame.winfo_height()
+            if not (left <= event.x_root <= right and top <= event.y_root <= bottom):
+                return None
+        except Exception:
+            return None
+        if getattr(event, "num", None) == 4:
+            distance = -110
+        elif getattr(event, "num", None) == 5:
+            distance = 110
+        else:
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return None
+            distance = -(delta / 120) * 110
+        self._animate_cards_scroll_by(distance)
+        return "break"
+
     def check_back_to_top(self):
+        if not hasattr(self, "cards_frame"):
+            return
         yview = self.cards_frame._parent_canvas.yview()
         if yview[0] > 0.1: # scrolled down more than 10%
             if not self.back_to_top_btn.winfo_ismapped(): # if not visible
                 self.animate_button_in()
         else:
+            if self._back_to_top_after is not None:
+                try:
+                    self.after_cancel(self._back_to_top_after)
+                except Exception:
+                    pass
+                self._back_to_top_after = None
             self.back_to_top_btn.place_forget()
-        self.after(100, self.check_back_to_top)
     def animate_button_in(self):
         self.back_to_top_btn.place(relx=0.5, rely=1.0, anchor="center")
         self.back_to_top_btn.lift() # bring to front
-        current = 1.0
+        started = time.perf_counter()
         def step():
-            nonlocal current
-            current -= 0.03
-            if current > 0.95:
-                self.back_to_top_btn.place(relx=0.5, rely=current, anchor="center")
-                self.after(30, step)
+            self._back_to_top_after = None
+            progress = min(1.0, (time.perf_counter() - started) / 0.18)
+            eased = 1 - (1 - progress) ** 3
+            self.back_to_top_btn.place(relx=0.5, rely=1.0 - 0.05 * eased, anchor="center")
+            if progress < 1.0:
+                self._back_to_top_after = self.after(16, step)
             else:
                 self.back_to_top_btn.place(relx=0.5, rely=0.95, anchor="center")
         step()
@@ -1739,7 +1853,6 @@ class PasswordManager(ctk.CTk):
         # === NEW: Prompt for singularity-specific sync key + master password ===
         old_salt = self.salt
         old_fernet = self.fernet
-        old_master = self.master_password
         old_verif = self.settings.get("verification")
         foreign_fernet = None
         success = False
@@ -1774,7 +1887,6 @@ class PasswordManager(ctk.CTk):
             # Restore original vault state
             self.salt = old_salt
             self.fernet = old_fernet
-            self.master_password = old_master
             if old_verif is not None:
                 self.settings["verification"] = old_verif
             else:
@@ -2014,29 +2126,43 @@ class PasswordManager(ctk.CTk):
         safe_modal(progress_popup)
         progress_popup.update_idletasks()
         count = 0
-        dest_root = os.path.normpath(stored_icons_path)
-        with zipfile.ZipFile(import_file, "r") as archive:
-            members_to_extract = []
-            for member in archive.infolist():
-                name = member.filename.replace("\\", "/").lstrip("/").lstrip("\\")
-                if not name:
-                    continue
-                target_path = os.path.normpath(os.path.join(dest_root, name))
-                if not target_path.startswith(dest_root + os.sep) and target_path != dest_root:
-                    continue
-                if member.is_dir():
-                    os.makedirs(target_path, exist_ok=True)
-                    continue
-                members_to_extract.append((member, target_path))
-            total = len(members_to_extract)
-            for i, (member, target_path) in enumerate(members_to_extract, start=1):
-                os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                with archive.open(member, "r") as src, open(target_path, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                count += 1
-                if total > 0:
-                    progress_bar.set(i / total)
-                    progress_popup.update_idletasks()
+        dest_root = os.path.abspath(stored_icons_path)
+        try:
+            with zipfile.ZipFile(import_file, "r") as archive:
+                infos = archive.infolist()
+                if len(infos) > 2000:
+                    raise ValueError("The icon archive contains too many files (limit: 2,000).")
+                members_to_extract = []
+                uncompressed_size = 0
+                for member in infos:
+                    name = member.filename.replace("\\", "/")
+                    parts = [part for part in name.split("/") if part not in ("", ".")]
+                    if not parts or name.startswith("/") or (len(parts[0]) > 1 and parts[0][1] == ":"):
+                        raise ValueError("The icon archive contains an invalid path.")
+                    if ".." in parts:
+                        raise ValueError("The icon archive contains a path that leaves the icon folder.")
+                    target_path = os.path.abspath(os.path.join(dest_root, *parts))
+                    if os.path.commonpath((dest_root, target_path)) != dest_root:
+                        raise ValueError("The icon archive contains a path outside the icon folder.")
+                    if member.is_dir():
+                        continue
+                    uncompressed_size += member.file_size
+                    if member.file_size < 0 or uncompressed_size > 64 * 1024 * 1024:
+                        raise ValueError("The icon archive is too large (limit: 64 MB unpacked).")
+                    members_to_extract.append((member, target_path))
+                total = len(members_to_extract)
+                for i, (member, target_path) in enumerate(members_to_extract, start=1):
+                    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                    with archive.open(member, "r") as src, open(target_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    count += 1
+                    if total > 0:
+                        progress_bar.set(i / total)
+                        progress_popup.update_idletasks()
+        except Exception as e:
+            progress_popup.destroy()
+            messagebox.showerror("Import failed", f"The icon archive could not be imported.\n\n{e}")
+            return
         progress_popup.destroy()
         messagebox.showinfo(
             "Imported",
@@ -2068,11 +2194,25 @@ class PasswordManager(ctk.CTk):
     # --- Load Cards ---
     def load_cards(self):
         """Only rebuild cards in the cards_frame, not the entire UI"""
+        if self._cards_scroll_after is not None:
+            try:
+                self.after_cancel(self._cards_scroll_after)
+            except Exception:
+                pass
+            self._cards_scroll_after = None
+        self._cards_scroll_pending_units = 0
+        if self._back_to_top_scroll_after is not None:
+            try:
+                self.after_cancel(self._back_to_top_scroll_after)
+            except Exception:
+                pass
+            self._back_to_top_scroll_after = None
         for widget in self.cards_frame.winfo_children():
             widget.destroy()
         self._rebuild_cards()
         # Scroll to top
         self.cards_frame._parent_canvas.yview_moveto(0)
+        self.check_back_to_top()
     def _rebuild_cards(self):
         """Internal method that rebuilds the cards grid"""
         search_term = self.search_var.get().strip().lower()
@@ -2121,6 +2261,10 @@ class PasswordManager(ctk.CTk):
                 ctk.CTkLabel(no_results_frame, text="Try adjusting your search", font=("Nunito", 12), text_color=ACCENT_DIM).pack()
             return
 
+        try:
+            icon_filenames = set(os.listdir(stored_icons_path))
+        except OSError:
+            icon_filenames = set()
         for i, row in enumerate(rows):
             id_, title, user, pwd_enc, notes = row
             title = title or "(No title)"
@@ -2128,18 +2272,23 @@ class PasswordManager(ctk.CTk):
                 (
                     os.path.join(stored_icons_path, f"{id_}{ext}")
                     for ext in (".png", ".jpg", ".jpeg")
-                    if os.path.exists(os.path.join(stored_icons_path, f"{id_}{ext}"))
+                    if f"{id_}{ext}" in icon_filenames
                 ),
                 None,
             )
             pil_img = None
+            image_size = min(240, card_width - 28) if icon_path else 0
             if icon_path:
                 try:
-                    pil_img = Image.open(icon_path)
+                    with Image.open(icon_path) as source_img:
+                        resampling = getattr(Image, "Resampling", Image).LANCZOS
+                        source_img.thumbnail((image_size, image_size), resampling)
+                        pil_img = source_img.copy()
                 except Exception:
                     pil_img = None
 
-            image_size = min(240, card_width - 28) if pil_img else 0
+            if pil_img is None:
+                image_size = 0
             shadow_frame = ctk.CTkFrame(
                 self.cards_frame,
                 fg_color=CARD_HOVER,
@@ -2184,9 +2333,8 @@ class PasswordManager(ctk.CTk):
 
             def copy_text(text, msg="Copied to clipboard!"):
                 if text:
-                    self.clipboard_clear()
-                    self.clipboard_append(text)
-                    messagebox.showinfo("Copied", msg)
+                    if self._copy_to_clipboard(text):
+                        messagebox.showinfo("Copied", f"{msg}\nClipboard clears after 30 seconds.")
 
             user_label = ctk.CTkLabel(
                 bottom_frame,
@@ -2254,6 +2402,7 @@ class PasswordManager(ctk.CTk):
                     font=("Nunito", 10),
                     **options,
                 ).grid(row=0, column=button_col, sticky="ew", padx=2)
+            self._bind_card_mousewheel(shadow_frame)
     # --- Search Helper Methods ---
     def _update_search_buttons(self):
         """Show/hide search and clear buttons based on search text"""
@@ -2365,9 +2514,16 @@ class PasswordManager(ctk.CTk):
             if not file:
                 return
             try:
+                if os.path.getsize(file) > 50 * 1024 * 1024:
+                    raise ValueError("Choose an image smaller than 50 MB.")
                 with Image.open(file) as source_image:
                     source_image.seek(0)
-                    original_img = ImageOps.exif_transpose(source_image).convert("RGBA")
+                    if source_image.width * source_image.height > 40_000_000:
+                        raise ValueError("Choose an image with 40 megapixels or fewer.")
+                    original_img = ImageOps.exif_transpose(source_image)
+                    resampling = getattr(Image, "Resampling", Image).LANCZOS
+                    original_img.thumbnail((2048, 2048), resampling)
+                    original_img = original_img.convert("RGBA")
             except Exception as e:
                 messagebox.showerror("Image could not be opened", str(e), parent=popup)
                 return
@@ -2642,6 +2798,13 @@ class PasswordManager(ctk.CTk):
         popup.resizable(False, False)
         PasswordManager.set_window_icon(popup)
         ctk.CTkLabel(popup, text="Export Passwords", font=("Nunito", 14, "bold"), text_color=TEXT, fg_color=BG).pack(pady=(12,6))
+        ctk.CTkLabel(
+            popup,
+            text="Exports contain readable passwords. Store the exported file securely and delete it when finished.",
+            text_color="#f0b35c",
+            wraplength=760,
+            font=("Nunito", 11),
+        ).pack(pady=(0, 4), padx=18)
         export_frame = ctk.CTkScrollableFrame(popup, fg_color=BG, width=400, height=210)
         export_frame.pack(pady=12, padx=12, fill="both", expand=True)
         def add_section(parent, name):
@@ -2973,21 +3136,20 @@ class PasswordManager(ctk.CTk):
             try:
                 url = "https://api.github.com/repos/DirectedHunt42/BlackHole/releases/latest"
                 req = urllib.request.Request(url, headers={'User-Agent': 'EchoHub', 'Accept': 'application/vnd.github.v3+json'})
-                with urllib.request.urlopen(req) as response:
+                with urllib.request.urlopen(req, timeout=15) as response:
                     data = json.loads(response.read().decode('utf-8'))
                 q.put(data)
-            except:
+            except Exception:
                 q.put(None)
         threading.Thread(target=check_task, daemon=True).start()
         def process_queue():
             try:
                 data = q.get_nowait()
-                if data:
-                    self.do_update_confirm(data, auto_check)
             except queue.Empty:
-                pass
-            self.after(100, process_queue)
-        self.after(100, process_queue)
+                self.after(250, process_queue)
+                return
+            if data:
+                self.do_update_confirm(data, auto_check)
     def do_update_confirm(self, data, auto_check):
         try:
             title = data.get('name', '').strip()
@@ -3038,8 +3200,8 @@ class PasswordManager(ctk.CTk):
         def change():
             new_pwd = new_pwd_var.get()
             confirm = confirm_var.get()
-            if not new_pwd or new_pwd != confirm:
-                messagebox.showerror("Error", "Passwords do not match or empty!", parent=popup)
+            if len(new_pwd) < 12 or new_pwd != confirm:
+                messagebox.showerror("Error", "Use at least 12 characters and make sure both passwords match.", parent=popup)
                 return
             popup.destroy()
             self._reencrypt_with_new_password(new_pwd)
@@ -3063,7 +3225,6 @@ class PasswordManager(ctk.CTk):
         if count == 0:
             progress_popup.destroy()
             messagebox.showinfo("Success", "Master password changed (no entries to re-encrypt).")
-            self.master_password = new_pwd # Update in-memory
             return
         step = 1.0 / count
         current = 0
@@ -3080,7 +3241,6 @@ class PasswordManager(ctk.CTk):
         self.settings["verification"] = new_verif
         self._save_settings()
         self.fernet = new_fernet
-        self.master_password = new_pwd # Update in-memory for verifies in same session
         progress_popup.destroy()
         messagebox.showinfo("Success", "Master password changed and entries re-encrypted.")
         self.load_cards() # Reload UI to refresh encrypted values in lambdas
@@ -3098,52 +3258,92 @@ class PasswordManager(ctk.CTk):
         safe_modal(progress_popup)
         q = queue.Queue()
         def download_task():
+            temp_path = None
             try:
-                assets = data.get('assets', [])
-                download_url = None
-                for asset in assets:
-                    if asset.get('name','') == 'Black_hole_setup.exe':
-                        download_url = asset.get('browser_download_url', None)
-                        break
-                if not download_url:
-                    raise Exception("No matching asset found")
-                temp_path = os.path.join(os.getenv("TEMP") or ".", "Black_hole_setup.exe")
-                req = urllib.request.Request(download_url, headers={'User-Agent': 'EchoHub'})
-                with urllib.request.urlopen(req) as response:
-                    total_size = int(response.headers.get('Content-Length', 0))
+                asset = next((item for item in data.get("assets", [])
+                              if item.get("name") == "Black_hole_setup.exe"), None)
+                if not asset:
+                    raise ValueError("No installer was attached to this release.")
+                download_url = asset.get("browser_download_url", "")
+                parsed_url = urlsplit(download_url)
+                if parsed_url.scheme != "https" or parsed_url.hostname != "github.com":
+                    raise ValueError("The release installer URL is not a trusted HTTPS GitHub URL.")
+                digest_field = asset.get("digest") or ""
+                if not digest_field.lower().startswith("sha256:"):
+                    raise ValueError("This release does not publish a SHA-256 installer digest, so it cannot be verified.")
+                expected_digest = digest_field.split(":", 1)[1].lower()
+                if len(expected_digest) != 64 or any(c not in "0123456789abcdef" for c in expected_digest):
+                    raise ValueError("The release installer digest is malformed.")
+                expected_size = int(asset.get("size") or 0)
+                max_size = 500 * 1024 * 1024
+                if expected_size <= 0 or expected_size > max_size:
+                    raise ValueError("The release installer size is missing or exceeds the 500 MB limit.")
+                fd, temp_path = tempfile.mkstemp(prefix="BlackHoleUpdate-", suffix=".exe")
+                os.close(fd)
+                req = urllib.request.Request(download_url, headers={"User-Agent": "BlackHole"})
+                hasher = hashlib.sha256()
+                downloaded = 0
+                last_progress_time = 0.0
+                with urllib.request.urlopen(req, timeout=30) as response, open(temp_path, "wb") as out_file:
+                    response_size = int(response.headers.get("Content-Length", 0) or 0)
+                    if response_size and response_size != expected_size:
+                        raise ValueError("The installer size does not match the release metadata.")
                     downloaded = 0
                     chunk_size = 1024 * 1024 # 1MB
-                    with open(temp_path, 'wb') as out_file:
-                        while True:
-                            chunk = response.read(chunk_size)
-                            if not chunk: break
-                            out_file.write(chunk)
-                            downloaded += len(chunk)
-                            q.put(('progress', downloaded, total_size))
-                q.put(('success', temp_path))
+                    while True:
+                        chunk = response.read(chunk_size)
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+                        if downloaded > max_size:
+                            raise ValueError("The downloaded installer exceeds the 500 MB limit.")
+                        hasher.update(chunk)
+                        out_file.write(chunk)
+                        now = time.monotonic()
+                        if now - last_progress_time >= 0.25:
+                            q.put(("progress", downloaded, expected_size))
+                            last_progress_time = now
+                if downloaded != expected_size:
+                    raise ValueError("The downloaded installer size does not match the release metadata.")
+                if hasher.hexdigest().lower() != expected_digest:
+                    raise ValueError("The installer SHA-256 digest does not match the release metadata.")
+                q.put(("success", temp_path))
             except Exception as e:
-                q.put(('error', str(e)))
+                if temp_path and os.path.exists(temp_path):
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
+                q.put(("error", str(e)))
         threading.Thread(target=download_task, daemon=True).start()
         def process_queue():
             try:
                 result = q.get_nowait()
-                if result[0] == 'progress':
+                if result[0] == "progress":
                     downloaded, total = result[1], result[2]
                     if total > 0:
                         progress_bar.set(downloaded / total)
                         mb_down = downloaded / (1024 * 1024)
                         mb_total = total / (1024 * 1024)
                         label.configure(text=f"Downloading: {mb_down:.2f} / {mb_total:.2f} MB")
-                elif result[0] == 'success':
+                    self.after(100, process_queue)
+                elif result[0] == "success":
+                    try:
+                        os.startfile(result[1])
+                    except Exception as e:
+                        try:
+                            os.remove(result[1])
+                        except OSError:
+                            pass
+                        progress_popup.destroy()
+                        messagebox.showerror("Error", f"The verified installer could not be opened: {e}")
+                        return
                     progress_popup.destroy()
-                    os.startfile(result[1])
-                    os._exit(0)
-                elif result[0] == 'error':
+                    self.destroy()
+                elif result[0] == "error":
                     progress_popup.destroy()
                     messagebox.showerror("Error", f"Failed to download update: {result[1]}")
             except queue.Empty:
-                self.after(100, process_queue)
-            else:
                 self.after(100, process_queue)
         self.after(100, process_queue)
         self.wait_window(progress_popup)

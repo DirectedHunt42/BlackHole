@@ -39,6 +39,23 @@ Contributors should follow these best practices to maintain project security:
 - Keep dependencies up to date before submitting pull requests  
 - Follow the [Code of Conduct](./CODE_OF_CONDUCT.md)
 
+## Vault data handling
+
+- The SQLite vault encrypts password values with Fernet. Titles, usernames,
+  notes, and other entry metadata remain readable in the database file.
+- Password exports (including CSV, text, spreadsheets, and documents) are
+  readable files. Keep them in a protected location and remove them when they
+  are no longer needed.
+- New and changed master passwords must contain at least 12 characters. The
+  current PBKDF2-HMAC-SHA256 derivation uses 390,000 iterations. Increasing
+  that value safely requires recording a KDF version and supporting existing
+  vaults and sync keys during migration.
+- Clipboard values copied by the app are cleared after 30 seconds if the
+  clipboard still contains the value Black Hole copied.
+
+These protections do not replace Windows account security, disk encryption,
+or safe handling of vault backups.
+
 ---
 
 ## Disclosure Policy

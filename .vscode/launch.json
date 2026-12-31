@@ -1,0 +1,14 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Black Hole (source)",
+      "type": "debugpy",
+      "request": "launch",
+      "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "program": "${workspaceFolder}\\BlackHole.py",
+      "console": "integratedTerminal",
+      "preLaunchTask": "Black Hole: Prepare source environment"
+    }
+  ]
+}

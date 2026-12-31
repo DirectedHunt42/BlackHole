@@ -2,5 +2,8 @@
 /Log
 /__pycache__
 *.exe
-/.vscode
+/.vscode/*
+!/.vscode/launch.json
+!/.vscode/tasks.json
+/.venv/
 BlackHole
