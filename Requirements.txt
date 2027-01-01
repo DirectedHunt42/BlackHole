@@ -9,3 +9,5 @@ pandas
 openpyxl
 python-pptx
 darkdetect
+pywebview
+pythonnet

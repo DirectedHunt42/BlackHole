@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Black Hole</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div id="brand-assets" data-dark="brand-dark" data-light="brand-light" hidden></div>
+  <main id="lock-screen" class="lock-screen is-hidden">
+    <section class="lock-card">
+      <img class="brand-logo lock-logo" data-brand-logo alt="Black Hole Password Manager">
+      <p class="eyebrow">PRIVATE PASSWORD VAULT</p>
+      <h1>Welcome back</h1>
+      <p class="muted">Unlock your local vault to continue.</p>
+      <form id="unlock-form" class="stack-form">
+        <label for="master-password">Master password</label>
+        <div class="password-input-wrap">
+          <input id="master-password" type="password" autocomplete="current-password" required autofocus>
+          <button id="unlock-show" class="icon-button input-action" type="button" aria-label="Show password">
+            <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M2.5 12s3.3-6 9.5-6 9.5 6 9.5 6-3.3 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>
+          </button>
+        </div>
+        <p id="unlock-error" class="form-error" aria-live="polite"></p>
+        <button class="primary-button wide-button" type="submit">Unlock vault</button>
+      </form>
+    </section>
+  </main>
+
+  <div id="app-shell" class="app-shell is-hidden">
+    <aside class="sidebar">
+      <div class="brand-lockup">
+        <img class="brand-logo" data-brand-logo alt="Black Hole">
+      </div>
+      <div class="side-divider"></div>
+      <button class="nav-item active" type="button" aria-current="page">
+        <svg class="ui-icon nav-glyph" aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
+        <span>All entries</span>
+        <span id="entry-count" class="nav-count">0</span>
+      </button>
+      <div class="sidebar-spacer"></div>
+      <div class="privacy-card">
+        <svg class="ui-icon privacy-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14.5v2"/></svg>
+        <strong>Your vault stays local</strong>
+        <p>Passwords are opened only when you reveal or copy them.</p>
+      </div>
+      <button id="settings-button" class="nav-item secondary-nav" type="button">
+        <svg class="ui-icon nav-glyph" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1a1.8 1.8 0 1 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .9v.2a1.8 1.8 0 1 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.9l-.1.1a1.8 1.8 0 1 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.9-3h-.2a1.8 1.8 0 1 1 0-3.6h.2a1.8 1.8 0 0 0 .9-3l-.1-.1a1.8 1.8 0 1 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.9v-.2a1.8 1.8 0 1 1 3.6 0v.2a1.8 1.8 0 0 0 3 .9l.1-.1a1.8 1.8 0 1 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .9 3h.2a1.8 1.8 0 1 1 0 3.6h-.2a1.8 1.8 0 0 0-.9 3Z"/></svg>
+        <span>Settings</span>
+      </button>
+      <div class="sidebar-footer"><span class="status-dot"></span><span>Encrypted vault</span><span id="version-label"></span></div>
+    </aside>
+
+    <section class="workspace">
+      <header class="topbar">
+        <div class="mobile-brand"><img class="brand-logo" data-brand-logo alt="Black Hole"></div>
+        <div class="search-wrap">
+          <svg class="ui-icon search-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg>
+          <input id="search-input" type="search" placeholder="Search entries" autocomplete="off" aria-label="Search entries">
+          <kbd>Ctrl K</kbd>
+        </div>
+        <div class="toolbar-actions">
+          <div class="menu-wrap">
+            <button id="more-button" class="quiet-button" type="button" aria-haspopup="true" aria-expanded="false">More <svg class="ui-icon chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+            <div id="more-menu" class="menu-popover is-hidden" role="menu">
+              <button data-action="Import" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"/><path d="M5 17v3h14v-3"/></svg> Import</button>
+              <button data-action="Export" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5"/><path d="M5 17v3h14v-3"/></svg> Export</button>
+              <button data-action="Show Sync Key" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-3 3"/></svg> Show sync key</button>
+              <div class="menu-separator"></div>
+              <button data-action="Help" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9a2.5 2.5 0 1 1 4.2 1.8c-1.2 1.1-1.8 1.5-1.8 3"/><path d="M12 17.5h.01"/></svg> Help</button>
+              <button data-action="About" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg> About</button>
+            </div>
+          </div>
+          <button id="theme-button" class="icon-button theme-button" type="button" aria-label="Toggle color theme">
+            <svg class="ui-icon theme-sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+            <svg class="ui-icon theme-moon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.5 15.2A8.6 8.6 0 0 1 8.8 3.5 8.8 8.8 0 1 0 20.5 15.2Z"/><path d="m16 4 .6 1.4L18 6l-1.4.6L16 8l-.6-1.4L14 6l1.4-.6L16 4Z"/></svg>
+          </button>
+          <button id="add-button" class="primary-button add-button" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg> Add entry</button>
+        </div>
+      </header>
+
+      <div class="main-scroll" id="main-scroll">
+        <section class="page-heading">
+          <div>
+            <p class="eyebrow">YOUR PRIVATE SPACE</p>
+            <h1>All entries</h1>
+            <p class="muted">Your logins, organized and ready when you need them.</p>
+          </div>
+          <label class="sort-control">
+            <span>Sort by</span>
+            <select id="sort-select" aria-label="Sort entries">
+              <option value="default">Recently added</option>
+              <option value="a-z">Name, A to Z</option>
+              <option value="z-a">Name, Z to A</option>
+              <option value="custom">Custom order</option>
+            </select>
+            <button id="edit-order-button" class="quiet-button is-hidden" type="button">Edit order</button>
+          </label>
+        </section>
+        <section id="entry-grid" class="entry-grid" aria-live="polite"></section>
+        <div id="loading-state" class="loading-state is-hidden"><span class="spinner"></span> Loading entries...</div>
+        <div id="empty-state" class="empty-state is-hidden">
+          <div class="empty-art" aria-hidden="true"><svg class="empty-key-icon" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-3 3"/></svg></div>
+          <h2 id="empty-title">Your vault is empty</h2>
+          <p id="empty-copy">Add your first login and keep it close at hand.</p>
+          <button id="empty-add-button" class="primary-button" type="button">Add your first entry</button>
+        </div>
+        <div id="load-sentinel" class="load-sentinel" aria-hidden="true"></div>
+      </div>
+    </section>
+  </div>
+
+  <dialog id="entry-dialog" class="app-dialog">
+    <form id="entry-form" method="dialog" class="dialog-content">
+      <div class="dialog-heading">
+        <div><p class="eyebrow">VAULT ENTRY</p><h2 id="entry-dialog-title">Add entry</h2></div>
+        <button class="icon-button dialog-close" value="cancel" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+      </div>
+      <label for="entry-title">Name</label>
+      <input id="entry-title" name="title" maxlength="500" placeholder="e.g. Email account" required>
+      <div class="form-row">
+        <div><label for="entry-username">Username</label><input id="entry-username" name="username" autocomplete="username"></div>
+        <div><label for="entry-password">Password</label>
+          <div class="password-input-wrap"><input id="entry-password" name="password" type="password" autocomplete="new-password"><button id="generate-button" class="text-button" type="button">Generate</button></div>
+          <div id="password-strength" class="strength-line"><span></span><small>Strength</small></div>
+        </div>
+      </div>
+      <label for="entry-notes">Notes</label>
+      <textarea id="entry-notes" name="notes" rows="4" maxlength="64000" placeholder="Optional details"></textarea>
+      <div class="dialog-options">
+        <label class="check-label"><input id="entry-pinned" type="checkbox"><span>Pin to tray</span></label>
+        <button id="icon-button" class="quiet-button icon-upload" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg> Add icon</button>
+      </div>
+      <p id="entry-error" class="form-error" aria-live="polite"></p>
+      <div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button id="save-entry-button" class="primary-button" type="submit">Save entry</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="notes-dialog" class="app-dialog notes-dialog">
+    <div class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">ENTRY NOTES</p><h2 id="notes-title"></h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p id="notes-body" class="notes-body"></p><div class="dialog-actions"><button class="primary-button dialog-close" type="button">Done</button></div></div>
+  </dialog>
+  <dialog id="order-dialog" class="app-dialog order-dialog">
+    <div class="dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow">DISPLAY PREFERENCE</p><h2>Custom entry order</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p class="muted order-help">Select an entry, then move it up or down.</p>
+      <ol id="order-list" class="order-list"></ol>
+      <p id="order-error" class="form-error" aria-live="polite"></p>
+      <div class="dialog-actions order-dialog-actions">
+        <div><button id="order-up-button" class="quiet-button" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 14 6-6 6 6"/></svg> Move up</button><button id="order-down-button" class="quiet-button" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 10 6 6 6-6"/></svg> Move down</button></div>
+        <div><button class="quiet-button dialog-close" type="button">Cancel</button><button id="save-order-button" class="primary-button" type="button">Save order</button></div>
+      </div>
+    </div>
+  </dialog>
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>

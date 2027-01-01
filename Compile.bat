@@ -38,7 +38,11 @@ py -m PyInstaller --noconfirm --onefile --windowed --clean ^
     --icon "%APP_ICON%" ^
     --add-data "%SCRIPT_DIR%Icons;Icons" ^
     --add-data "%SCRIPT_DIR%Fonts;Fonts" ^
+    --add-data "%SCRIPT_DIR%webui;webui" ^
     --add-data "%SCRIPT_DIR%LICENSE.txt;." ^
+    --collect-all webview ^
+    --collect-all pythonnet ^
+    --collect-all clr_loader ^
     --collect-all PIL ^
     --hidden-import=customtkinter ^
     --hidden-import=tkinter ^
@@ -54,6 +58,10 @@ py -m PyInstaller --noconfirm --onefile --windowed --clean ^
     --hidden-import=urllib.request ^
     --hidden-import=pptx ^
     --hidden-import=darkdetect ^
+    --hidden-import=webview.platforms.edgechromium ^
+    --hidden-import=webview.platforms.winforms ^
+    --hidden-import=clr ^
+    --hidden-import=clr_loader ^
     --hidden-import=win32event ^
     --hidden-import=win32api ^
     --hidden-import=winerror ^

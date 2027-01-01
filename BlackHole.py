@@ -1,4 +1,6 @@
 import datetime
+import base64
+import mimetypes
 import os
 import shutil
 import sys
@@ -26,6 +28,7 @@ import urllib.request # Added for potential server calls
 from urllib.parse import urlsplit
 import tempfile
 import time
+from concurrent.futures import Future
 import ctypes
 import queue
 import openpyxl
@@ -37,6 +40,7 @@ import darkdetect
 import secrets # Added for password generator
 import string # Added for password generator
 import hashlib # Added for simple key hashing
+import webview
 if platform.system() != "Windows":
     raise SystemExit("Black Hole currently supports Windows only.")
 LEGACY_APP_DATA_FOLDER_NAME = "NovaFoundry"
@@ -380,6 +384,8 @@ if platform.system() == "Windows":
         _bootstrap_log("Instance close/termination attempts complete; proceeding with startup.")
 # Set working directory to the script/exe directory
 SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
+RESOURCE_DIR = getattr(sys, "_MEIPASS", SCRIPT_DIR)
+WEB_UI_DIR = os.path.join(RESOURCE_DIR, "webui")
 os.chdir(SCRIPT_DIR)
 # --- App Icon ---
 APP_ICON_PATH = os.path.join(SCRIPT_DIR, "Icons", "BlackHole_Icon.ico")
@@ -516,6 +522,11 @@ class PasswordManager(ctk.CTk):
                 pass
     def __init__(self):
         super().__init__()
+        self._tk_thread_id = threading.get_ident()
+        self.webview_mode = True
+        self.webview_window = None
+        self.webview_loaded = False
+        self._allow_webview_close = False
         # load settings first (to get theme preference)
         self.settings = {"master_password_set": False}
         if os.path.exists(settings_path):
@@ -602,8 +613,9 @@ class PasswordManager(ctk.CTk):
             sys.exit()
         if self.authenticated:
             self._build_ui()
-            self.deiconify()
-            if platform.system() == "Windows":
+            if not self.webview_mode:
+                self.deiconify()
+            if platform.system() == "Windows" and not self.webview_mode:
                 self.after(250, lambda: self.state('zoomed'))
             self.load_cards()
             self.ui_built = True
@@ -640,8 +652,14 @@ class PasswordManager(ctk.CTk):
         else:
             self.exit_app()
     def exit_app(self):
+        self._allow_webview_close = True
         if platform.system() == "Windows":
             self.remove_tray()
+        if self.webview_window is not None:
+            try:
+                self.webview_window.destroy()
+            except Exception:
+                pass
         self.destroy()
     # --- Tray functions ---
     def add_tray(self):
@@ -729,18 +747,32 @@ class PasswordManager(ctk.CTk):
         user32.DestroyMenu(menu)
         user32.DestroyMenu(pinned_menu)
     def restore_from_tray(self):
+        if self.webview_mode and self.webview_window is not None:
+            try:
+                self.webview_window.restore()
+                self.webview_window.show()
+            except Exception:
+                pass
+            return
+        if self.webview_mode:
+            return
         if not self.authenticated:
             success = self._show_master_password_modal()
             if not success:
                 return
             self.authenticated = True
         if not self.ui_built:
-            self._build_ui()
+            if self.webview_mode:
+                self._build_ui()
+            else:
+                self._build_legacy_ui()
+                self.deiconify()
             self.load_cards()
             self.ui_built = True
-        self.after(250, lambda: self.state('zoomed'))
-        self.deiconify()
-        self.lift()
+        if not self.webview_mode:
+            self.after(250, lambda: self.state('zoomed'))
+            self.deiconify()
+            self.lift()
 
     def _copy_to_clipboard(self, value):
         value = str(value)
@@ -1398,8 +1430,11 @@ class PasswordManager(ctk.CTk):
             ctk.set_default_color_theme("dark-blue")
         except Exception:
             pass
-    # --- Build UI ---
+    # --- WebView UI and legacy fallback ---
     def _build_ui(self):
+        self.webview_mode = True
+
+    def _build_legacy_ui(self):
         header = ctk.CTkFrame(self, fg_color=BG)
         header.pack(fill="x", padx=16, pady=(14, 0))
 
@@ -1543,6 +1578,54 @@ class PasswordManager(ctk.CTk):
         self.bind("<Next>", lambda e: self._scroll_cards(1, "pages"))
         if self.settings.get("check_updates_on_startup", True):
             self.check_for_update(True)
+
+    def _activate_legacy_ui(self):
+        self.webview_mode = False
+        self.webview_window = None
+        self.webview_loaded = False
+        messagebox.showwarning(
+            "WebView2 unavailable",
+            "Black Hole could not start the embedded Microsoft Edge WebView2 window, so it opened the built-in compatibility interface. Install the Microsoft Edge WebView2 Runtime and restart Black Hole for the new interface.",
+            parent=self,
+        )
+        if self.authenticated:
+            self._build_legacy_ui()
+            self.deiconify()
+            self.state("zoomed")
+            self.load_cards()
+            self.ui_built = True
+
+    def _handle_webview_closing(self):
+        if self._allow_webview_close:
+            return True
+        if self.settings.get("minimize_to_tray", False):
+            self.after(0, self._hide_webview_to_tray)
+        else:
+            self.after(0, self.exit_app)
+        return False
+
+    def _hide_webview_to_tray(self):
+        self.authenticated = False
+        self.fernet = None
+        if self.webview_window is not None:
+            try:
+                self.webview_window.run_js("window.lockVault && window.lockVault()")
+            except Exception:
+                pass
+            try:
+                self.webview_window.hide()
+            except Exception:
+                pass
+
+    def _mark_webview_loaded(self):
+        self.webview_loaded = True
+
+    def _refresh_webview(self):
+        if self.webview_window is not None and self.webview_loaded:
+            try:
+                self.webview_window.run_js("window.refreshEntries && window.refreshEntries(true)")
+            except Exception:
+                pass
 
     def _handle_more_action(self, action):
         actions = {
@@ -2071,6 +2154,15 @@ class PasswordManager(ctk.CTk):
         self.settings["theme"] = theme_mode
         self._save_settings()
         self._apply_theme(theme_mode)
+        if self.webview_mode:
+            if self.webview_window is not None and self.webview_loaded:
+                try:
+                    self.webview_window.run_js(
+                        f"window.applyTheme && window.applyTheme('{current_theme}')"
+                    )
+                except Exception:
+                    pass
+            return
         messagebox.showinfo("Theme Changed", f"Theme changed to {theme_mode.capitalize()}. The app will fully apply the new theme on next launch.")
         os._exit(1)
     def toggle_startup(self, value):
@@ -2194,6 +2286,9 @@ class PasswordManager(ctk.CTk):
     # --- Load Cards ---
     def load_cards(self):
         """Only rebuild cards in the cards_frame, not the entire UI"""
+        if self.webview_mode:
+            self._refresh_webview()
+            return
         if self._cards_scroll_after is not None:
             try:
                 self.after_cancel(self._cards_scroll_after)
@@ -3128,8 +3223,7 @@ class PasswordManager(ctk.CTk):
         self.conn.close()
         shutil.rmtree(app_data_dir)
         messagebox.showinfo("Reset Complete", "App reset. Restart the application.")
-        self.destroy()
-        sys.exit()
+        self.exit_app()
     def check_for_update(self, auto_check):
         q = queue.Queue()
         def check_task():
@@ -3339,7 +3433,7 @@ class PasswordManager(ctk.CTk):
                         messagebox.showerror("Error", f"The verified installer could not be opened: {e}")
                         return
                     progress_popup.destroy()
-                    self.destroy()
+                    self.exit_app()
                 elif result[0] == "error":
                     progress_popup.destroy()
                     messagebox.showerror("Error", f"Failed to download update: {result[1]}")
@@ -3347,8 +3441,479 @@ class PasswordManager(ctk.CTk):
                 self.after(100, process_queue)
         self.after(100, process_queue)
         self.wait_window(progress_popup)
-# --- Run App ---
+class WebViewApi:
+    """Small, local-only bridge between the WebView UI and the vault."""
+
+    def __init__(self, app):
+        # pywebview introspects public attributes; exposing the app also exposes its native window.
+        self._app = app
+
+    def _call_on_tk(self, callback):
+        if threading.get_ident() == self._app._tk_thread_id:
+            return callback()
+        result = Future()
+
+        def run():
+            if result.cancelled():
+                return
+            try:
+                result.set_result(callback())
+            except BaseException as error:
+                result.set_exception(error)
+
+        try:
+            self._app.after(0, run)
+        except Exception as error:
+            raise RuntimeError("The vault window is no longer available.") from error
+        return result.result(timeout=120)
+
+    def _icon_data(self, entry_id):
+        for extension in (".png", ".jpg", ".jpeg"):
+            path = os.path.join(stored_icons_path, f"{entry_id}{extension}")
+            if not os.path.isfile(path):
+                continue
+            try:
+                if os.path.getsize(path) > 8 * 1024 * 1024:
+                    return ""
+                mime = mimetypes.guess_type(path)[0] or "image/png"
+                with open(path, "rb") as icon_file:
+                    encoded = base64.b64encode(icon_file.read()).decode("ascii")
+                return f"data:{mime};base64,{encoded}"
+            except OSError:
+                return ""
+        return ""
+
+    def getStatus(self):
+        def get_status():
+            return {
+                "locked": not self._app.authenticated,
+                "theme": self._app.settings.get("theme", "dark"),
+                "orderMode": self._app.order_mode,
+                "version": VERSION,
+            }
+        return self._call_on_tk(get_status)
+
+    def unlock(self, password):
+        def unlock_on_tk():
+            if self._app.authenticated:
+                return {"ok": True}
+            if not isinstance(password, str) or len(password) > 4096 or self._app.salt is None:
+                return {"ok": False, "error": "Incorrect master password."}
+            try:
+                fernet = Fernet(derive_key(password, self._app.salt))
+                verification = self._app.settings.get("verification")
+                if verification:
+                    if fernet.decrypt(verification.encode()).decode() != "VERIFICATION":
+                        raise ValueError("Verification failed")
+                elif self._app.c is not None:
+                    row = self._app.c.execute(
+                        "SELECT password FROM passwords WHERE password IS NOT NULL LIMIT 1"
+                    ).fetchone()
+                    if row and row[0]:
+                        fernet.decrypt(row[0].encode())
+                self._app.fernet = fernet
+                self._app.authenticated = True
+                self._app.ui_built = True
+                return {"ok": True}
+            except Exception:
+                return {"ok": False, "error": "Incorrect master password."}
+        return self._call_on_tk(unlock_on_tk)
+
+    def getEntries(self, search="", sort="default", offset=0):
+        search = str(search or "")[:200].strip().lower()
+        sort = sort if sort in ("default", "a-z", "z-a", "custom") else "default"
+        try:
+            offset = max(0, int(offset))
+        except (TypeError, ValueError):
+            offset = 0
+
+        def get_entries():
+            if not self._app.authenticated or self._app.c is None:
+                return {"locked": True, "entries": [], "total": 0, "nextOffset": 0, "hasMore": False}
+            params = ()
+            where = ""
+            if search:
+                where = " WHERE LOWER(COALESCE(title, '')) LIKE ? OR LOWER(COALESCE(username, '')) LIKE ?"
+                needle = f"%{search}%"
+                params = (needle, needle)
+            if sort == "custom":
+                self._app.c.execute("SELECT id, title, username, notes FROM passwords" + where, params)
+                rows = self._app.c.fetchall()
+                row_by_id = {row[0]: row for row in rows}
+                order = [item for item in self._app.custom_order if item in row_by_id]
+                ordered_ids = set(order)
+                order.extend(sorted((item for item in row_by_id if item not in ordered_ids), reverse=True))
+                total = len(order)
+                rows = [row_by_id[item] for item in order[offset:offset + 100]]
+            else:
+                order_by = {
+                    "default": "id DESC",
+                    "a-z": "LOWER(COALESCE(title, '')) ASC, id ASC",
+                    "z-a": "LOWER(COALESCE(title, '')) DESC, id DESC",
+                }[sort]
+                total = self._app.c.execute("SELECT COUNT(*) FROM passwords" + where, params).fetchone()[0]
+                self._app.c.execute(
+                    "SELECT id, title, username, notes FROM passwords" + where +
+                    f" ORDER BY {order_by} LIMIT 100 OFFSET ?",
+                    params + (offset,),
+                )
+                rows = self._app.c.fetchall()
+            try:
+                icon_names = set(os.listdir(stored_icons_path))
+            except OSError:
+                icon_names = set()
+            entries = [{
+                "id": row[0],
+                "title": row[1] or "(No title)",
+                "username": row[2] or "",
+                "hasNotes": bool(row[3]),
+                "hasIcon": any(f"{row[0]}{ext}" in icon_names for ext in (".png", ".jpg", ".jpeg")),
+                "pinned": row[0] in self._app.pinned,
+            } for row in rows]
+            next_offset = offset + len(entries)
+            return {"locked": False, "entries": entries, "total": total,
+                    "nextOffset": next_offset, "hasMore": next_offset < total}
+        return self._call_on_tk(get_entries)
+
+    def getEntry(self, entry_id):
+        def get_entry():
+            if not self._app.authenticated:
+                raise RuntimeError("Unlock the vault first.")
+            try:
+                entry_id_int = int(entry_id)
+            except (TypeError, ValueError):
+                raise ValueError("Invalid entry.")
+            row = self._app.c.execute(
+                "SELECT title, username, password, notes FROM passwords WHERE id=?", (entry_id_int,)
+            ).fetchone()
+            if not row:
+                raise ValueError("Entry not found.")
+            title, username, encrypted_password, notes = row
+            password = self._app.fernet.decrypt(encrypted_password.encode()).decode() if encrypted_password else ""
+            return {"id": entry_id_int, "title": title or "", "username": username or "",
+                    "password": password, "notes": notes or "", "pinned": entry_id_int in self._app.pinned}
+        return self._call_on_tk(get_entry)
+
+    def getCustomOrder(self):
+        def get_custom_order():
+            if not self._app.authenticated or self._app.c is None:
+                raise RuntimeError("Unlock the vault first.")
+            self._app.c.execute("SELECT id, title FROM passwords")
+            rows = self._app.c.fetchall()
+            title_by_id = {row[0]: row[1] or "(No title)" for row in rows}
+            order = []
+            seen = set()
+            for entry_id in self._app.custom_order:
+                if entry_id in title_by_id and entry_id not in seen:
+                    order.append(entry_id)
+                    seen.add(entry_id)
+            order.extend(sorted((entry_id for entry_id in title_by_id if entry_id not in seen), reverse=True))
+            return {"entries": [{"id": entry_id, "title": title_by_id[entry_id]} for entry_id in order]}
+        return self._call_on_tk(get_custom_order)
+
+    def saveCustomOrder(self, entry_ids):
+        if not isinstance(entry_ids, list) or len(entry_ids) > 100000:
+            return {"ok": False, "error": "Invalid entry order."}
+        try:
+            requested_ids = [int(entry_id) for entry_id in entry_ids]
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid entry order."}
+
+        def save_custom_order():
+            if not self._app.authenticated or self._app.c is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            self._app.c.execute("SELECT id FROM passwords")
+            existing_ids = {row[0] for row in self._app.c.fetchall()}
+            if len(requested_ids) != len(existing_ids) or set(requested_ids) != existing_ids:
+                return {"ok": False, "error": "The entry list changed. Reopen the order editor and try again."}
+            self._app.custom_order = requested_ids
+            self._app.order_mode = "custom"
+            self._app._save_order()
+            return {"ok": True}
+        return self._call_on_tk(save_custom_order)
+
+    def getPassword(self, entry_id):
+        def get_password():
+            if not self._app.authenticated:
+                raise RuntimeError("Unlock the vault first.")
+            try:
+                entry_id_int = int(entry_id)
+            except (TypeError, ValueError):
+                raise ValueError("Invalid entry.")
+            row = self._app.c.execute("SELECT password FROM passwords WHERE id=?", (entry_id_int,)).fetchone()
+            if not row:
+                raise ValueError("Entry not found.")
+            encrypted_password = row[0]
+            password = self._app.fernet.decrypt(encrypted_password.encode()).decode() if encrypted_password else ""
+            return {"password": password}
+        return self._call_on_tk(get_password)
+
+    def getNotes(self, entry_id):
+        def get_notes():
+            if not self._app.authenticated:
+                raise RuntimeError("Unlock the vault first.")
+            row = self._app.c.execute("SELECT notes FROM passwords WHERE id=?", (int(entry_id),)).fetchone()
+            if not row:
+                raise ValueError("Entry not found.")
+            return {"notes": row[0] or ""}
+        return self._call_on_tk(get_notes)
+
+    def getIcon(self, entry_id):
+        try:
+            entry_id_int = int(entry_id)
+        except (TypeError, ValueError):
+            return ""
+        return self._call_on_tk(lambda: self._icon_data(entry_id_int) if self._app.authenticated else "")
+
+    def saveEntry(self, entry):
+        if not isinstance(entry, dict):
+            return {"ok": False, "error": "Invalid entry data."}
+        title = str(entry.get("title", "")).strip()
+        username = str(entry.get("username", ""))
+        password = str(entry.get("password", ""))
+        notes = str(entry.get("notes", ""))
+        if not title:
+            return {"ok": False, "error": "An entry name is required."}
+        if len(title) > 500 or len(username) > 4096 or len(password) > 16384 or len(notes) > 64000:
+            return {"ok": False, "error": "One of the fields is too long."}
+        try:
+            entry_id = int(entry["id"]) if entry.get("id") is not None else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid entry id."}
+
+        def save_entry():
+            if not self._app.authenticated or self._app.fernet is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            encrypted_password = self._app.fernet.encrypt(password.encode()).decode() if password else ""
+            if entry_id is None:
+                self._app.c.execute(
+                    "INSERT INTO passwords (title, username, password, notes) VALUES (?, ?, ?, ?)",
+                    (title, username, encrypted_password, notes),
+                )
+                saved_id = self._app.c.lastrowid
+                if self._app.order_mode == "custom":
+                    self._app.custom_order.append(saved_id)
+            else:
+                exists = self._app.c.execute("SELECT 1 FROM passwords WHERE id=?", (entry_id,)).fetchone()
+                if not exists:
+                    return {"ok": False, "error": "Entry not found."}
+                self._app.c.execute(
+                    "UPDATE passwords SET title=?, username=?, password=?, notes=? WHERE id=?",
+                    (title, username, encrypted_password, notes, entry_id),
+                )
+                saved_id = entry_id
+            if bool(entry.get("pinned")) and saved_id not in self._app.pinned:
+                self._app.pinned.append(saved_id)
+            elif not bool(entry.get("pinned")) and saved_id in self._app.pinned:
+                self._app.pinned.remove(saved_id)
+            self._app.conn.commit()
+            self._app._save_order()
+            self._app._save_pinned()
+            return {"ok": True, "id": saved_id}
+        return self._call_on_tk(save_entry)
+
+    def deleteEntry(self, entry_id):
+        def delete_entry():
+            if not self._app.authenticated:
+                raise RuntimeError("Unlock the vault first.")
+            entry_id_int = int(entry_id)
+            self._app.c.execute("DELETE FROM passwords WHERE id=?", (entry_id_int,))
+            self._app.conn.commit()
+            self._app.pinned = [item for item in self._app.pinned if item != entry_id_int]
+            self._app.custom_order = [item for item in self._app.custom_order if item != entry_id_int]
+            self._app._save_pinned()
+            self._app._save_order()
+            for extension in (".png", ".jpg", ".jpeg"):
+                path = os.path.join(stored_icons_path, f"{entry_id_int}{extension}")
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            return {"ok": True}
+        return self._call_on_tk(delete_entry)
+
+    def copyUsername(self, entry_id):
+        def copy_username():
+            if not self._app.authenticated:
+                raise RuntimeError("Unlock the vault first.")
+            row = self._app.c.execute("SELECT username FROM passwords WHERE id=?", (int(entry_id),)).fetchone()
+            if not row or not row[0]:
+                return {"ok": False}
+            return {"ok": self._app._copy_to_clipboard(row[0])}
+        return self._call_on_tk(copy_username)
+
+    def copyPassword(self, entry_id):
+        def copy_password():
+            if not self._app.authenticated or self._app.fernet is None:
+                raise RuntimeError("Unlock the vault first.")
+            row = self._app.c.execute("SELECT password FROM passwords WHERE id=?", (int(entry_id),)).fetchone()
+            if not row:
+                raise ValueError("Entry not found.")
+            encrypted_password = row[0]
+            password = self._app.fernet.decrypt(encrypted_password.encode()).decode() if encrypted_password else ""
+            return {"ok": self._app._copy_to_clipboard(password)}
+        return self._call_on_tk(copy_password)
+
+    def chooseIcon(self, entry_id):
+        def choose_icon():
+            if not self._app.authenticated:
+                raise RuntimeError("Unlock the vault first.")
+            entry_id_int = int(entry_id)
+            exists = self._app.c.execute("SELECT 1 FROM passwords WHERE id=?", (entry_id_int,)).fetchone()
+            if not exists:
+                raise ValueError("Save the entry before adding an icon.")
+            patterns = " ".join(f"*{extension}" for extension in sorted(Image.registered_extensions()))
+            file_path = filedialog.askopenfilename(
+                title="Choose an entry icon",
+                filetypes=[("Supported image files", patterns), ("All files", "*.*")],
+                parent=self._app,
+            )
+            if not file_path:
+                return False
+            if os.path.getsize(file_path) > 50 * 1024 * 1024:
+                raise ValueError("Choose an image smaller than 50 MB.")
+            with Image.open(file_path) as source_image:
+                source_image.seek(0)
+                if source_image.width * source_image.height > 40_000_000:
+                    raise ValueError("Choose an image with 40 megapixels or fewer.")
+                image = ImageOps.exif_transpose(source_image)
+                image.thumbnail((350, 350), getattr(Image, "Resampling", Image).LANCZOS)
+                image = image.convert("RGBA")
+            target = os.path.join(stored_icons_path, f"{entry_id_int}.png")
+            image.save(target, format="PNG", optimize=True)
+            for extension in (".jpg", ".jpeg"):
+                old_path = os.path.join(stored_icons_path, f"{entry_id_int}{extension}")
+                if os.path.exists(old_path):
+                    os.remove(old_path)
+            return True
+        return self._call_on_tk(choose_icon)
+
+    def generatePassword(self):
+        alphabet = string.ascii_letters + string.digits + string.punctuation
+        return "".join(secrets.choice(alphabet) for _ in range(20))
+
+    def setTheme(self, theme):
+        theme = "light" if theme == "light" else "dark"
+        def set_theme():
+            self._app.settings["theme"] = theme
+            self._app._save_settings()
+            self._app._apply_theme(theme)
+            return {"ok": True}
+        return self._call_on_tk(set_theme)
+
+    def openAction(self, action):
+        actions = {
+            "Import": self._app.import_popup,
+            "Export": self._app.export_popup,
+            "Show Sync Key": self._app.reshow_sync_key_display_popup,
+            "Help": self._app.show_help,
+            "About": self._app.show_about,
+            "Settings": self._app.show_settings_popup,
+            "Check for Updates": lambda: self._app.check_for_update(False),
+        }
+        callback = actions.get(str(action))
+        if callback is None:
+            return {"ok": False, "error": "Unknown action."}
+
+        def open_action():
+            if not self._app.authenticated:
+                return {"ok": False, "error": "Unlock the vault first."}
+            try:
+                self._app.after(0, callback)
+                return {"ok": True}
+            except Exception as error:
+                return {"ok": False, "error": str(error)}
+        return self._call_on_tk(open_action)
+
+
+def _run_tk_backend(ready, state):
+    try:
+        app = PasswordManager()
+        state["app"] = app
+        ready.set()
+        app.mainloop()
+    except BaseException as error:
+        state["error"] = error
+        ready.set()
+
+
+def _load_webview_html():
+    with open(os.path.join(WEB_UI_DIR, "index.html"), "r", encoding="utf-8") as html_file:
+        html = html_file.read()
+    with open(os.path.join(WEB_UI_DIR, "styles.css"), "r", encoding="utf-8") as css_file:
+        css = css_file.read()
+    with open(os.path.join(WEB_UI_DIR, "app.js"), "r", encoding="utf-8") as js_file:
+        javascript = js_file.read()
+    html = html.replace('<link rel="stylesheet" href="styles.css">', f"<style>{css}</style>")
+    html = html.replace('<script defer src="app.js"></script>', "")
+    html = html.replace("</body>", f"<script>{javascript}</script></body>")
+    brand_images = {
+        "data-dark=\"brand-dark\"": os.path.join(RESOURCE_DIR, "Icons", "BlackHole_Transparent_Wide.png"),
+        "data-light=\"brand-light\"": os.path.join(RESOURCE_DIR, "Icons", "BlackHole_Transparent_Wide_Dark.png"),
+    }
+    for marker, image_path in brand_images.items():
+        with open(image_path, "rb") as image_file:
+            encoded = base64.b64encode(image_file.read()).decode("ascii")
+        html = html.replace(marker, f'{marker.split("=")[0]}="data:image/png;base64,{encoded}"')
+    if 'href="styles.css"' in html or 'src="app.js"' in html:
+        raise RuntimeError("The local WebView UI assets could not be embedded.")
+    return html
+
+
 if __name__ == "__main__":
-    app = PasswordManager()
-    print("Black Hole Password Manager started.")
-    app.mainloop()
+    backend_ready = threading.Event()
+    backend_state = {}
+    backend_thread = threading.Thread(
+        target=_run_tk_backend,
+        args=(backend_ready, backend_state),
+        name="BlackHole-Tk-Backend",
+        daemon=True,
+    )
+    backend_thread.start()
+    backend_ready.wait()
+    app = backend_state.get("app")
+    if app is None:
+        error = backend_state.get("error")
+        if not isinstance(error, SystemExit):
+            _bootstrap_log(f"Application startup failed: {error}")
+        sys.exit(1)
+
+    try:
+        use_legacy_fallback = False
+        start_hidden = "--minimize" in sys.argv and app.settings.get("minimize_to_tray", False)
+        app.webview_window = webview.create_window(
+            "Black Hole Password Manager",
+            html=_load_webview_html(),
+            js_api=WebViewApi(app),
+            width=1180,
+            height=790,
+            min_size=(720, 540),
+            resizable=True,
+            hidden=start_hidden,
+            background_color="#0b1020",
+        )
+        app.webview_window.events.closing += app._handle_webview_closing
+        app.webview_window.events.loaded += lambda: app.after(0, app._mark_webview_loaded)
+        app.ui_built = True
+        print("Black Hole Password Manager started.")
+        webview.start(gui="edgechromium")
+    except Exception as error:
+        use_legacy_fallback = True
+        _bootstrap_log(f"WebView2 startup failed; opening the native fallback UI: {error}")
+        if app.webview_window is not None:
+            try:
+                app.webview_window.destroy()
+            except Exception:
+                pass
+        try:
+            app.after(0, app._activate_legacy_ui)
+        except Exception:
+            pass
+    finally:
+        if not use_legacy_fallback and backend_thread.is_alive():
+            try:
+                app.after(0, app.exit_app)
+            except Exception:
+                pass
+        backend_thread.join()

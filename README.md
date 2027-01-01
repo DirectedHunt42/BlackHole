@@ -1,8 +1,9 @@
 # Black Hole
 
-Black Hole is a Windows password manager that keeps password data on your
-device. A master password protects access to the vault, and saved password
-values are encrypted before they are stored.
+Black Hole is a Windows password manager with an embedded Microsoft Edge
+WebView2 interface. Its HTML, CSS, and JavaScript are bundled locally; vault
+operations stay in the Python application. A master password protects access
+to the vault, and saved password values are encrypted before they are stored.
 
 ## Features
 
@@ -25,8 +26,12 @@ when it is still the value Black Hole copied.
 Open the repository folder in VS Code. Use **Run and Debug** and select
 **Black Hole (source)** to run the Python app. VS Code creates a local `.venv`
 and installs `Requirements.txt` the first time. To create the Windows
-installer, run **Terminal → Run Task → Black Hole: Build installer**; the
-installer is placed in your Downloads folder.
+installer, choose **Terminal > Run Task > Black Hole: Build installer**; the
+installer is placed in your Downloads folder. Black Hole uses the Microsoft
+Edge WebView2 Runtime for its main window. It is already present on many
+Windows systems; if it is missing, install the [Evergreen WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
+and restart Black Hole. The app shows its built-in compatibility interface if
+WebView2 cannot start.
 
 ## Install
 
