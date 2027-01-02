@@ -3,7 +3,7 @@
 ; Non-commercial use only
 
 #define MyAppName "Black Hole"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "Black Hole"
 #define MyAppURL "https://github.com/DirectedHunt42/BlackHole"
 #define MyAppExeName "BlackHole.exe"

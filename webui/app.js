@@ -13,6 +13,7 @@
   const byId = (id) => document.getElementById(id);
   const grid = byId("entry-grid");
   const mainScroll = byId("main-scroll");
+  const scrollTopButton = byId("scroll-to-top-button");
   const searchInput = byId("search-input");
   const sortSelect = byId("sort-select");
   const entryDialog = byId("entry-dialog");
@@ -239,6 +240,10 @@
   function hideEmptyState() {
     byId("empty-state").classList.add("is-hidden");
     byId("loading-state").classList.add("is-hidden");
+  }
+
+  function updateScrollTopButton() {
+    scrollTopButton.classList.toggle("is-hidden", mainScroll.scrollTop < mainScroll.clientHeight);
   }
 
   async function refreshEntries(reset = false) {
@@ -1078,6 +1083,9 @@
   }
 
   function bindEvents() {
+    mainScroll.addEventListener("scroll", updateScrollTopButton, { passive: true });
+    window.addEventListener("resize", updateScrollTopButton);
+    scrollTopButton.addEventListener("click", () => mainScroll.scrollTo({ top: 0, behavior: "smooth" }));
     byId("unlock-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       byId("unlock-error").textContent = "";

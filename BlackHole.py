@@ -400,7 +400,7 @@ FONT_LIGHT = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-Light.ttf")
 FONT_ITALIC = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-Italic.ttf")
 FONT_SEMIBOLD = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-SemiBold.ttf")
 LICENSE_TEXT = os.path.join(SCRIPT_DIR, "LICENSE.txt")
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 # Load all the font files for Tkinter (on Windows)
 if platform.system() == "Windows":
     fonts = [FONT_REGULAR, FONT_MEDIUM, FONT_BOLD, FONT_LIGHT, FONT_ITALIC, FONT_SEMIBOLD]
@@ -1414,10 +1414,23 @@ class PasswordManager(ctk.CTk):
         if not self._vault_encryption_cleanup_pending():
             return True
         try:
-            self.c.execute("PRAGMA secure_delete=ON")
-            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            def checkpoint_wal():
+                checkpoint = self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                try:
+                    result = checkpoint.fetchone()
+                    if result and result[0]:
+                        raise sqlite3.OperationalError("The vault database is still in use.")
+                finally:
+                    checkpoint.close()
+
+            secure_delete = self.conn.execute("PRAGMA secure_delete=ON")
+            try:
+                secure_delete.fetchall()
+            finally:
+                secure_delete.close()
+            checkpoint_wal()
             self.conn.execute("VACUUM")
-            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            checkpoint_wal()
             self.c.execute(
                 "UPDATE vault_metadata SET value='0' WHERE key='encryption_cleanup_pending'"
             )
