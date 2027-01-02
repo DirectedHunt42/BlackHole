@@ -3,7 +3,7 @@
 ; Non-commercial use only
 
 #define MyAppName "Black Hole"
-#define MyAppVersion "1.12.1"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Black Hole"
 #define MyAppURL "https://github.com/DirectedHunt42/BlackHole"
 #define MyAppExeName "BlackHole.exe"
@@ -68,6 +68,10 @@ Root: HKCR; Subkey: ".sungularity"; ValueType: string; ValueName: ""; ValueData:
 Root: HKCR; Subkey: "BlackHole.Singularity"; ValueType: string; ValueName: ""; ValueData: "Singularity Vault"; Flags: uninsdeletekey
 Root: HKCR; Subkey: "BlackHole.Singularity\\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\\Icons\\Singularity_Icon.ico"
 Root: HKCR; Subkey: "BlackHole.Singularity\\shell\\open\\command"; ValueType: string; ValueName: ""; ValueData: """{app}\\{#MyAppExeName}"" ""%1"""
+Root: HKCR; Subkey: ".singularity2"; ValueType: string; ValueName: ""; ValueData: "BlackHole.Singularity2"; Flags: uninsdeletevalue
+Root: HKCR; Subkey: "BlackHole.Singularity2"; ValueType: string; ValueName: ""; ValueData: "Black Hole v2 Vault"; Flags: uninsdeletekey
+Root: HKCR; Subkey: "BlackHole.Singularity2\\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\\Icons\\Singularity_V2_Icon.ico"
+Root: HKCR; Subkey: "BlackHole.Singularity2\\shell\\open\\command"; ValueType: string; ValueName: ""; ValueData: """{app}\\{#MyAppExeName}"" ""%1"""
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

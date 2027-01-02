@@ -1,7 +1,8 @@
 (() => {
   "use strict";
 
-  const state = { initialized: false, locked: true, loading: false, pendingReset: false, hasMore: false, offset: 0, total: 0, icons: new Map(), revealTimers: new Map(), orderItems: [], selectedOrderIndex: -1 };
+  const state = { initialized: false, locked: true, loading: false, pendingReset: false, hasMore: false, offset: 0, total: 0, icons: new Map(), revealTimers: new Map(), orderItems: [], selectedOrderIndex: -1, vaultPath: "", newVaultDirectory: "", singularityPath: "", importColumns: [], pendingTrayCopy: null };
+  let confirmResolver = null;
   const byId = (id) => document.getElementById(id);
   const grid = byId("entry-grid");
   const mainScroll = byId("main-scroll");
@@ -53,14 +54,70 @@
     document.documentElement.dataset.theme = resolved;
     const logo = resolved === "light" ? brandAssets.dataset.light : brandAssets.dataset.dark;
     document.querySelectorAll("[data-brand-logo]").forEach((image) => { image.src = logo; });
+    document.querySelectorAll("[data-brand-mark]").forEach((image) => { image.src = brandAssets.dataset.mark; });
   }
   setTheme(document.documentElement.dataset.theme);
 
   function setLocked(locked) {
     state.locked = locked;
+    if (locked) byId("legacy-encryption-warning").classList.add("is-hidden");
+    byId("window-titlebar").classList.toggle("is-locked", locked);
     byId("lock-screen").classList.toggle("is-hidden", !locked);
     byId("app-shell").classList.toggle("is-hidden", locked);
-    if (locked) window.setTimeout(() => byId("master-password").focus(), 100);
+    if (locked) window.setTimeout(() => {
+      const field = byId("unlock-form").classList.contains("is-hidden")
+        ? byId("setup-form").classList.contains("is-hidden") ? byId("import-sync-key") : byId("setup-password")
+        : byId("master-password");
+      field.focus();
+    }, 100);
+  }
+
+  function showSetupScreen() {
+    setLocked(true);
+    byId("lock-eyebrow").textContent = "FIRST TIME SETUP";
+    byId("lock-title").textContent = "Create your vault";
+    byId("lock-copy").textContent = "Choose a strong master password to protect your entries.";
+    byId("unlock-form").classList.add("is-hidden");
+    byId("setup-form").classList.remove("is-hidden");
+    byId("import-vault-form").classList.add("is-hidden");
+  }
+
+  function showVaultImportForm() {
+    byId("setup-form").classList.add("is-hidden");
+    byId("import-vault-form").classList.remove("is-hidden");
+    byId("lock-title").textContent = "Import an existing vault";
+    byId("lock-copy").textContent = "Choose the database and enter its sync key and master password.";
+    window.setTimeout(() => byId("import-sync-key").focus(), 80);
+  }
+
+  async function enterVault() {
+    byId("master-password").value = "";
+    byId("setup-password").value = "";
+    byId("setup-confirm").value = "";
+    byId("import-master-password").value = "";
+    try { setWindowMaximized(await apiCall("maximizeWindow")); } catch (_) {}
+    setLocked(false);
+    await refreshEntries(true);
+  }
+
+  function requestTrayUnlock(entryId) {
+    const selectedId = Number(entryId);
+    state.pendingTrayCopy = selectedId;
+    byId("lock-brand-logo").classList.add("is-hidden");
+    const selectedIcon = byId("lock-entry-icon");
+    selectedIcon.classList.remove("is-hidden", "has-image");
+    selectedIcon.replaceChildren(svgIcon("key", "lock-entry-fallback"));
+    apiCall("getPinnedIcon", selectedId).then((data) => {
+      if (state.pendingTrayCopy === selectedId && data) applyIcon(selectedIcon, data);
+    }).catch(() => {});
+    byId("lock-eyebrow").textContent = "VERIFY TO COPY";
+    byId("lock-title").textContent = "Confirm your identity";
+    byId("lock-copy").textContent = "Enter your master password to copy this pinned password.";
+    byId("unlock-form").classList.remove("is-hidden");
+    byId("setup-form").classList.add("is-hidden");
+    byId("import-vault-form").classList.add("is-hidden");
+    byId("unlock-error").textContent = "";
+    setLocked(true);
   }
 
   function lockVault() {
@@ -74,6 +131,13 @@
     state.pendingReset = false;
     state.orderItems = [];
     state.selectedOrderIndex = -1;
+    state.pendingTrayCopy = null;
+    byId("lock-brand-logo").classList.remove("is-hidden");
+    byId("lock-entry-icon").classList.add("is-hidden");
+    byId("lock-entry-icon").classList.remove("has-image");
+    byId("lock-entry-icon").replaceChildren(svgIcon("key", "lock-entry-fallback"));
+    if (confirmResolver) confirmResolver(false);
+    confirmResolver = null;
     grid.replaceChildren();
     byId("entry-count").textContent = "0";
     searchInput.value = "";
@@ -85,12 +149,26 @@
     hideEmptyState();
     entryForm.reset();
     entryForm.dataset.entryId = "";
+    byId("icon-file-input").value = "";
     byId("master-password").value = "";
     if (entryDialog.open) entryDialog.close();
     const notesDialog = byId("notes-dialog");
     if (notesDialog.open) notesDialog.close();
     const orderDialog = byId("order-dialog");
     if (orderDialog.open) orderDialog.close();
+    for (const id of ["settings-dialog", "sync-key-dialog", "change-password-dialog", "reset-dialog",
+      "about-dialog", "import-dialog", "column-map-dialog", "export-dialog", "singularity-dialog", "confirm-dialog"]) {
+      const dialog = byId(id);
+      if (dialog.open) dialog.close();
+    }
+    byId("sync-key-form").reset();
+    byId("sync-key-value").value = "";
+    byId("sync-key-result").classList.add("is-hidden");
+    byId("reveal-sync-key").classList.remove("is-hidden");
+    byId("change-password-form").reset();
+    byId("reset-form").reset();
+    byId("export-form").reset();
+    byId("singularity-form").reset();
     setLocked(true);
   }
 
@@ -100,11 +178,25 @@
     try {
       const status = await apiCall("getStatus");
       setTheme(status.theme);
+      setWindowMaximized(false);
       byId("version-label").textContent = `v${status.version || ""}`;
       if (["default", "a-z", "z-a", "custom"].includes(status.orderMode)) sortSelect.value = status.orderMode;
       byId("edit-order-button").classList.toggle("is-hidden", sortSelect.value !== "custom");
-      setLocked(status.locked);
-      if (!status.locked) await refreshEntries(true);
+      if (status.needsSetup) showSetupScreen();
+      else {
+        byId("lock-eyebrow").textContent = "PRIVATE PASSWORD VAULT";
+        byId("lock-title").textContent = "Welcome back";
+        byId("lock-copy").textContent = "Unlock your vault to continue.";
+        byId("unlock-form").classList.remove("is-hidden");
+        byId("setup-form").classList.add("is-hidden");
+        byId("import-vault-form").classList.add("is-hidden");
+        setLocked(status.locked);
+        if (!status.locked) setWindowMaximized(await apiCall("maximizeWindow"));
+        if (!status.locked) await refreshEntries(true);
+        apiCall("getSettings").then((settings) => {
+          if (settings.checkUpdates) checkForUpdates(false);
+        }).catch(() => {});
+      }
     } catch (error) {
       state.initialized = false;
       toast(error.message || "Could not open the vault.", true);
@@ -138,6 +230,7 @@
         setLocked(true);
         return;
       }
+      applyEncryptionWarning(result.encryptionVersion, result.encryptionCleanupPending);
       state.total = result.total;
       state.offset = result.nextOffset;
       state.hasMore = result.hasMore;
@@ -160,6 +253,22 @@
         refreshEntries(true);
       }
     }
+  }
+
+  function applyEncryptionWarning(version, cleanupPending = false) {
+    const warning = byId("legacy-encryption-warning");
+    const isLegacy = Number(version) < 2;
+    const isVisible = isLegacy || Boolean(cleanupPending);
+    warning.classList.toggle("is-hidden", !isVisible);
+    warning.querySelector("span").textContent = isLegacy
+      ? "Older format: usernames and notes are unencrypted"
+      : "Encrypted; storage cleanup pending";
+    warning.querySelector("button").textContent = isLegacy ? "Review" : "Details";
+    warning.title = isLegacy
+      ? "Passwords are encrypted. Usernames and notes are readable in this older database format."
+      : cleanupPending
+        ? "Encryption is active. Black Hole will retry removing old plaintext from the database when it starts."
+        : "Usernames, notes, and passwords are encrypted.";
   }
 
   function makeButton(label, className, handler, title = label) {
@@ -304,7 +413,8 @@
     editButton.prepend(svgIcon("edit", "ui-icon action-icon"));
     actions.append(editButton);
     const deleteButton = makeButton("Delete", "card-action delete", async () => {
-      if (!window.confirm(`Delete \"${entry.title || "this entry"}\"?`)) return;
+      const confirmed = await confirmAction("Delete this entry?", `“${entry.title || "Untitled entry"}” will be removed from your vault.`, "Delete entry");
+      if (!confirmed) return;
       try {
         await apiCall("deleteEntry", entry.id);
         if (state.locked) return;
@@ -478,6 +588,161 @@
     }
   }
 
+  function showDialog(id) {
+    const dialog = byId(id);
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function openAction(action) {
+    try {
+      const result = await apiCall("openAction", action);
+      if (!result.ok) throw new Error(result.error || "Could not open this screen.");
+      if (result.action === "Settings") {
+        const settings = await apiCall("getSettings");
+        byId("setting-launch").checked = settings.launchWithWindows;
+        byId("setting-tray").checked = settings.minimizeToTray;
+        byId("setting-updates").checked = settings.checkUpdates;
+        byId("settings-theme").value = settings.theme;
+        const fullyEncrypted = Number(settings.encryptionVersion) >= 2;
+        byId("encryption-status").textContent = fullyEncrypted
+          ? settings.encryptionCleanupPending
+            ? "Usernames, notes, and passwords are encrypted. Database cleanup will retry when Black Hole starts."
+            : "Usernames, notes, and passwords are encrypted. Entry names remain visible for sorting and tray labels."
+          : "Usernames and notes are readable in this older format. Passwords are encrypted; entry names stay visible for sorting and tray labels.";
+        byId("encryption-upgrade-options").classList.toggle("is-hidden", fullyEncrypted);
+        applyEncryptionWarning(settings.encryptionVersion, settings.encryptionCleanupPending);
+        byId("settings-error").textContent = "";
+        showDialog("settings-dialog");
+      } else if (result.action === "Show Sync Key") {
+        byId("sync-key-form").reset();
+        byId("sync-key-error").textContent = "";
+        byId("sync-key-result").classList.add("is-hidden");
+        byId("reveal-sync-key").classList.remove("is-hidden");
+        showDialog("sync-key-dialog");
+      } else if (result.action === "Import") {
+        byId("import-error").textContent = "";
+        showDialog("import-dialog");
+      } else if (result.action === "Export") {
+        byId("export-form").reset();
+        byId("export-error").textContent = "";
+        showDialog("export-dialog");
+      } else if (result.action === "About") {
+        const about = await apiCall("getAbout");
+        byId("about-version").textContent = `Version ${about.version}`;
+        byId("about-license").textContent = about.license;
+        showDialog("about-dialog");
+      }
+    } catch (error) { toast(error.message || "Could not open this screen.", true); }
+  }
+
+  function updateSetting(input, name, value = input.checked) {
+    input.disabled = true;
+    apiCall("updateSetting", name, value).then((result) => {
+      if (!result.ok) throw new Error(result.error || "Could not save setting.");
+      if (name === "theme") setTheme(value);
+    }).catch((error) => toast(error.message, true)).finally(() => { input.disabled = false; });
+  }
+
+  async function checkForUpdates(notify = true) {
+    byId("check-updates-button").disabled = true;
+    byId("update-status").textContent = "Checking for updates…";
+    byId("open-release-button").classList.add("is-hidden");
+    try {
+      const result = await apiCall("checkForUpdates");
+      if (!result.ok) throw new Error(result.error || "Could not check for updates.");
+      byId("update-status").textContent = result.available
+        ? `Version ${result.latest} is available (current: ${result.current}).`
+        : `You are using the latest version (${result.current}).`;
+      byId("open-release-button").classList.toggle("is-hidden", !result.available);
+      if (result.available && notify) toast(`Black Hole ${result.latest} is available.`);
+    } catch (error) {
+      byId("update-status").textContent = error.message;
+    } finally { byId("check-updates-button").disabled = false; }
+  }
+
+  async function selectSpreadsheet() {
+    byId("import-error").textContent = "";
+    try {
+      const result = await apiCall("selectSpreadsheet");
+      if (result.cancelled) return;
+      if (!result.ok) throw new Error(result.error || "Could not read spreadsheet.");
+      state.importColumns = result.columns;
+      const options = (select, includeNone) => {
+        select.replaceChildren();
+        if (includeNone) {
+          const none = document.createElement("option");
+          none.value = "";
+          none.textContent = "Not included";
+          select.append(none);
+        }
+        for (const column of result.columns) {
+          const option = document.createElement("option");
+          option.value = column;
+          option.textContent = column;
+          select.append(option);
+        }
+      };
+      options(byId("map-title"), false);
+      options(byId("map-username"), true);
+      options(byId("map-password"), true);
+      options(byId("map-notes"), true);
+      const pick = (select, patterns) => {
+        const found = result.columns.find((column) => patterns.some((pattern) => column.toLowerCase().includes(pattern)));
+        if (found) select.value = found;
+      };
+      pick(byId("map-title"), ["title", "name", "site", "account"]);
+      pick(byId("map-username"), ["username", "user", "email", "login"]);
+      pick(byId("map-password"), ["password", "pass"]);
+      pick(byId("map-notes"), ["note", "comment"]);
+      byId("column-map-error").textContent = "";
+      showDialog("column-map-dialog");
+    } catch (error) { byId("import-error").textContent = error.message; }
+  }
+
+  function downloadExport(result) {
+    const binary = atob(result.data);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
+    const url = URL.createObjectURL(new Blob([bytes], { type: result.mime }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = result.filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function setWindowMaximized(maximized) {
+    const isMaximized = Boolean(maximized);
+    document.body.classList.toggle("window-is-maximized", isMaximized);
+    const titlebar = byId("window-titlebar");
+    titlebar.classList.toggle("is-maximized", isMaximized);
+    titlebar.querySelector(".titlebar-title").classList.toggle("pywebview-drag-region", !isMaximized);
+    byId("window-maximize").setAttribute("aria-label", isMaximized ? "Restore window" : "Maximize window");
+  }
+
+  function openChangePasswordDialog() {
+    byId("change-password-form").reset();
+    byId("change-password-error").textContent = "";
+    showDialog("change-password-dialog");
+  }
+
+  function openResetDialog() {
+    byId("reset-form").reset();
+    byId("reset-error").textContent = "";
+    showDialog("reset-dialog");
+  }
+
+  function confirmAction(title, copy, buttonText) {
+    if (confirmResolver) confirmResolver(false);
+    byId("confirm-title").textContent = title;
+    byId("confirm-copy").textContent = copy;
+    byId("confirm-accept").textContent = buttonText;
+    showDialog("confirm-dialog");
+    return new Promise((resolve) => { confirmResolver = resolve; });
+  }
+
   function bindEvents() {
     byId("unlock-form").addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -485,13 +750,78 @@
       const button = event.currentTarget.querySelector("button[type=submit]");
       button.disabled = true;
       try {
+        if (state.pendingTrayCopy !== null) {
+          const result = await apiCall(
+            "copyPinnedPasswordFromTray",
+            state.pendingTrayCopy,
+            byId("master-password").value,
+          );
+          if (!result.ok) throw new Error(result.error || "Could not copy that password.");
+          state.pendingTrayCopy = null;
+          lockVault();
+          return;
+        }
         const result = await apiCall("unlock", byId("master-password").value);
         if (!result.ok) throw new Error(result.error || "Incorrect master password.");
-        byId("master-password").value = "";
-        setLocked(false);
-        await refreshEntries(true);
+        await enterVault();
       } catch (error) { byId("unlock-error").textContent = error.message; }
       finally { button.disabled = false; }
+    });
+    byId("setup-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const submit = event.currentTarget.querySelector("button[type=submit]");
+      byId("setup-error").textContent = "";
+      submit.disabled = true;
+      try {
+        const result = await apiCall("createVault", byId("setup-password").value, byId("setup-confirm").value, state.newVaultDirectory);
+        if (!result.ok) throw new Error(result.error || "Could not create the vault.");
+        await enterVault();
+        toast("Vault created.");
+      } catch (error) { byId("setup-error").textContent = error.message; }
+      finally { submit.disabled = false; }
+    });
+    byId("choose-folder-button").addEventListener("click", async () => {
+      byId("setup-error").textContent = "";
+      try {
+        const directory = await apiCall("chooseVaultFolder");
+        if (directory) {
+          state.newVaultDirectory = directory;
+          byId("setup-location").value = directory;
+          byId("setup-location").title = directory;
+        }
+      } catch (error) { byId("setup-error").textContent = error.message; }
+    });
+    byId("show-import-vault").addEventListener("click", showVaultImportForm);
+    byId("back-to-setup").addEventListener("click", () => {
+      byId("import-vault-form").classList.add("is-hidden");
+      byId("setup-form").classList.remove("is-hidden");
+      byId("lock-title").textContent = "Create your vault";
+      byId("lock-copy").textContent = "Choose a strong master password to protect your entries.";
+    });
+    byId("choose-vault-button").addEventListener("click", async () => {
+      byId("import-vault-error").textContent = "";
+      try {
+        const path = await apiCall("chooseVaultFile");
+        if (path) {
+          state.vaultPath = path;
+          byId("import-vault-path").value = path.split(/[\\/]/).pop();
+          byId("import-vault-path").title = path;
+        }
+      } catch (error) { byId("import-vault-error").textContent = error.message; }
+    });
+    byId("import-vault-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const submit = event.currentTarget.querySelector("button[type=submit]");
+      byId("import-vault-error").textContent = "";
+      submit.disabled = true;
+      try {
+        if (!state.vaultPath) throw new Error("Choose a vault file first.");
+        const result = await apiCall("importVault", state.vaultPath, byId("import-sync-key").value.trim(), byId("import-master-password").value);
+        if (!result.ok) throw new Error(result.error || "Could not import the vault.");
+        await enterVault();
+        toast("Vault imported.");
+      } catch (error) { byId("import-vault-error").textContent = error.message; }
+      finally { submit.disabled = false; }
     });
     byId("unlock-show").addEventListener("click", () => {
       const input = byId("master-password");
@@ -503,7 +833,8 @@
     byId("order-up-button").addEventListener("click", () => moveSelectedOrderItem(-1));
     byId("order-down-button").addEventListener("click", () => moveSelectedOrderItem(1));
     byId("save-order-button").addEventListener("click", saveCustomOrder);
-    byId("settings-button").addEventListener("click", () => apiCall("openAction", "Settings"));
+    byId("settings-button").addEventListener("click", () => openAction("Settings"));
+    byId("review-encryption-button").addEventListener("click", () => openAction("Settings"));
     byId("more-button").addEventListener("click", () => {
       const menu = byId("more-menu");
       const open = menu.classList.contains("is-hidden");
@@ -515,7 +846,200 @@
       if (!button) return;
       byId("more-menu").classList.add("is-hidden");
       byId("more-button").setAttribute("aria-expanded", "false");
-      apiCall("openAction", button.dataset.action).catch((error) => toast(error.message, true));
+      openAction(button.dataset.action);
+    });
+    byId("window-minimize").addEventListener("click", () => apiCall("minimizeWindow").catch((error) => toast(error.message, true)));
+    byId("window-maximize").addEventListener("click", async () => {
+      try { setWindowMaximized(await apiCall("toggleMaximizeWindow")); }
+      catch (error) { toast(error.message, true); }
+    });
+    byId("window-close").addEventListener("click", () => apiCall("closeWindow").catch((error) => toast(error.message, true)));
+    document.querySelectorAll("[data-resize-edge]").forEach((handle) => {
+      handle.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        apiCall("beginWindowResize", handle.dataset.resizeEdge).catch((error) => toast(error.message, true));
+      });
+    });
+    byId("confirm-accept").addEventListener("click", () => {
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      byId("confirm-dialog").close();
+      if (resolve) resolve(true);
+    });
+    byId("confirm-cancel").addEventListener("click", () => byId("confirm-dialog").close());
+    byId("confirm-close").addEventListener("click", () => byId("confirm-dialog").close());
+    byId("confirm-dialog").addEventListener("close", () => {
+      const resolve = confirmResolver;
+      confirmResolver = null;
+      if (resolve) resolve(false);
+    });
+    byId("setting-launch").addEventListener("change", (event) => updateSetting(event.currentTarget, "launchWithWindows"));
+    byId("setting-tray").addEventListener("change", (event) => updateSetting(event.currentTarget, "minimizeToTray"));
+    byId("setting-updates").addEventListener("change", (event) => updateSetting(event.currentTarget, "checkUpdates"));
+    byId("settings-theme").addEventListener("change", (event) => updateSetting(event.currentTarget, "theme", event.currentTarget.value));
+    byId("check-updates-button").addEventListener("click", () => checkForUpdates(true));
+    byId("open-release-button").addEventListener("click", async () => {
+      try { await apiCall("openReleasePage"); }
+      catch (error) { toast(error.message, true); }
+    });
+    byId("settings-sync-key").addEventListener("click", () => openAction("Show Sync Key"));
+    byId("settings-change-password").addEventListener("click", openChangePasswordDialog);
+    byId("settings-encrypt-vault").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const exportBackup = byId("backup-before-encryption").checked;
+      const accepted = await confirmAction(
+        "Convert this vault to the newer format?",
+        exportBackup
+          ? "Black Hole will first ask where to save a version 1 backup, then encrypt usernames and notes. Entry names remain visible. Older Black Hole releases cannot read the converted vault."
+          : "This encrypts usernames and notes in place. Entry names remain visible. Older Black Hole releases cannot read the converted vault. Continue without exporting a backup?",
+        "Encrypt data",
+      );
+      if (!accepted) return;
+      button.disabled = true;
+      byId("settings-error").textContent = "";
+      try {
+        if (exportBackup) {
+          const backup = await apiCall("exportLegacyVaultBackup");
+          if (backup.cancelled) return;
+          if (!backup.ok) throw new Error(backup.error || "Could not export a legacy backup.");
+        }
+        const result = await apiCall("upgradeVaultEncryption");
+        if (!result.ok) throw new Error(result.error || "Could not encrypt the vault.");
+        byId("encryption-status").textContent = result.cleanupPending
+          ? "Usernames, notes, and passwords are encrypted. Database cleanup will retry when Black Hole starts."
+          : "Usernames, notes, and passwords are encrypted. Entry names remain visible for sorting and tray labels.";
+        byId("encryption-upgrade-options").classList.add("is-hidden");
+        applyEncryptionWarning(2, result.cleanupPending);
+        toast(result.cleanupPending ? "Encryption upgraded; database cleanup will retry on restart." : exportBackup ? "Legacy backup exported; vault encryption upgraded." : "Vault data encryption upgraded.", Boolean(result.cleanupPending));
+      } catch (error) {
+        byId("settings-error").textContent = error.message || "Could not encrypt the vault.";
+      } finally { button.disabled = false; }
+    });
+    byId("settings-reset").addEventListener("click", openResetDialog);
+    byId("sync-key-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      byId("sync-key-error").textContent = "";
+      try {
+        const result = await apiCall("getSyncKey", byId("sync-verify-password").value);
+        byId("sync-verify-password").value = "";
+        if (!result.ok) throw new Error(result.error || "Could not verify password.");
+        byId("sync-key-value").value = result.key;
+        byId("sync-key-result").classList.remove("is-hidden");
+        byId("reveal-sync-key").classList.add("is-hidden");
+      } catch (error) { byId("sync-key-error").textContent = error.message; }
+    });
+    byId("copy-sync-key").addEventListener("click", async () => {
+      try {
+        const result = await apiCall("copyText", byId("sync-key-value").value);
+        if (!result.ok) throw new Error(result.error || "Could not copy the sync key.");
+        toast("Sync key copied. Clipboard clears after 30 seconds.");
+      } catch (error) { toast(error.message || "Could not copy the sync key.", true); }
+    });
+    byId("change-password-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      byId("change-password-error").textContent = "";
+      try {
+        const result = await apiCall("changeMasterPassword", byId("current-master-password").value,
+          byId("new-master-password").value, byId("confirm-master-password").value);
+        if (!result.ok) throw new Error(result.error || "Could not change master password.");
+        byId("change-password-dialog").close();
+        toast("Master password changed.");
+      } catch (error) { byId("change-password-error").textContent = error.message; }
+    });
+    byId("reset-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      byId("reset-error").textContent = "";
+      try {
+        const result = await apiCall("resetApp", byId("reset-master-password").value);
+        if (!result.ok) throw new Error(result.error || "Could not reset settings.");
+        toast("Settings reset.");
+      } catch (error) { byId("reset-error").textContent = error.message; }
+    });
+    byId("import-spreadsheet-button").addEventListener("click", selectSpreadsheet);
+    byId("import-icons-button").addEventListener("click", async () => {
+      byId("import-error").textContent = "";
+      try {
+        const result = await apiCall("importIconBundle");
+        if (result.cancelled) return;
+        if (!result.ok) throw new Error(result.error || "Could not import icon pack.");
+        byId("import-dialog").close();
+        toast(`Imported ${result.count} icons.`);
+        await refreshEntries(true);
+      } catch (error) { byId("import-error").textContent = error.message; }
+    });
+    byId("import-singularity-button").addEventListener("click", () => {
+      byId("singularity-form").reset();
+      state.singularityPath = "";
+      byId("singularity-path").value = "";
+      byId("singularity-error").textContent = "";
+      showDialog("singularity-dialog");
+    });
+    byId("choose-singularity-button").addEventListener("click", async () => {
+      byId("singularity-error").textContent = "";
+      try {
+        const path = await apiCall("chooseSingularityFile");
+        if (path) {
+          state.singularityPath = path;
+          byId("singularity-path").value = path.split(/[\\/]/).pop();
+          byId("singularity-path").title = path;
+        }
+      } catch (error) { byId("singularity-error").textContent = error.message; }
+    });
+    byId("singularity-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      byId("singularity-error").textContent = "";
+      const submit = event.currentTarget.querySelector("button[type=submit]");
+      submit.disabled = true;
+      try {
+        if (!state.singularityPath) throw new Error("Choose a Black Hole vault file first.");
+        const result = await apiCall("exportForeignVault", state.singularityPath,
+          byId("singularity-sync-key").value.trim(), byId("singularity-password").value,
+          byId("singularity-format").value);
+        byId("singularity-password").value = "";
+        if (!result.ok) throw new Error(result.error || "Could not export this vault.");
+        downloadExport(result);
+        byId("singularity-dialog").close();
+        byId("import-dialog").close();
+        toast("Export download created.");
+      } catch (error) { byId("singularity-error").textContent = error.message; }
+      finally { submit.disabled = false; }
+    });
+    byId("column-map-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      byId("column-map-error").textContent = "";
+      const submit = event.currentTarget.querySelector("button[type=submit]");
+      submit.disabled = true;
+      try {
+        const mapping = {
+          title: byId("map-title").value,
+          username: byId("map-username").value || null,
+          password: byId("map-password").value || null,
+          notes: byId("map-notes").value || null,
+        };
+        const result = await apiCall("importSpreadsheet", mapping);
+        if (!result.ok) throw new Error(result.error || "Could not import entries.");
+        byId("column-map-dialog").close();
+        byId("import-dialog").close();
+        toast(`Imported ${result.count} entries.`);
+        await refreshEntries(true);
+      } catch (error) { byId("column-map-error").textContent = error.message; }
+      finally { submit.disabled = false; }
+    });
+    byId("export-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      byId("export-error").textContent = "";
+      const submit = event.currentTarget.querySelector("button[type=submit]");
+      submit.disabled = true;
+      try {
+        const result = await apiCall("exportVault", byId("export-format").value, byId("export-master-password").value);
+        byId("export-master-password").value = "";
+        if (!result.ok) throw new Error(result.error || "Could not create export.");
+        downloadExport(result);
+        byId("export-dialog").close();
+        toast("Export download created.");
+      } catch (error) { byId("export-error").textContent = error.message; }
+      finally { submit.disabled = false; }
     });
     document.addEventListener("pointerdown", (event) => {
       if (!event.target.closest(".menu-wrap")) {
@@ -545,18 +1069,33 @@
         updateStrength();
       } catch (error) { toast(error.message, true); }
     });
-    byId("icon-button").addEventListener("click", async () => {
+    byId("icon-button").addEventListener("click", () => {
       const id = entryForm.dataset.entryId;
       if (!id) return;
+      const input = byId("icon-file-input");
+      input.dataset.entryId = id;
+      input.value = "";
+      input.click();
+    });
+    byId("icon-file-input").addEventListener("change", async (event) => {
+      const input = event.currentTarget;
+      const file = input.files && input.files[0];
+      const id = Number(input.dataset.entryId);
+      if (!file || !id) return;
       try {
-        const icon = await apiCall("chooseIcon", Number(id));
-        if (state.locked) return;
-        if (icon) {
-          state.icons.set(Number(id), icon);
-          toast("Icon converted and saved as PNG.");
-          await refreshEntries(true);
+        if (file.size > 50 * 1024 * 1024) throw new Error("Choose an image smaller than 50 MB.");
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let index = 0; index < bytes.length; index += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
         }
+        const result = await apiCall("saveIcon", id, file.name, btoa(binary));
+        if (!result.ok) throw new Error(result.error || "Could not save this image.");
+        toast("Image converted and saved as PNG.");
+        await refreshEntries(true);
       } catch (error) { toast(error.message, true); }
+      finally { input.value = ""; }
     });
     document.querySelectorAll(".dialog-close, .dialog-cancel").forEach((button) => button.addEventListener("click", (event) => {
       event.currentTarget.closest("dialog")?.close();
@@ -584,6 +1123,11 @@
   window.applyTheme = setTheme;
   window.refreshEntries = refreshEntries;
   window.lockVault = lockVault;
+  window.setWindowMaximized = setWindowMaximized;
+  window.requestTrayUnlock = requestTrayUnlock;
+  window.openAction = openAction;
+  window.openChangePassword = openChangePasswordDialog;
+  window.openResetDialog = openResetDialog;
   window.addEventListener("pywebviewready", initialize, { once: true });
   if (window.pywebview && window.pywebview.api) initialize();
 })();

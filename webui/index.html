@@ -9,13 +9,22 @@
   <script defer src="app.js"></script>
 </head>
 <body>
-  <div id="brand-assets" data-dark="brand-dark" data-light="brand-light" hidden></div>
+  <div id="brand-assets" data-dark="brand-dark" data-light="brand-light" data-mark="compact-mark" hidden></div>
+  <header id="window-titlebar" class="window-titlebar is-locked">
+    <span class="titlebar-title pywebview-drag-region">Black Hole Password Manager</span>
+    <div class="window-controls">
+      <button id="window-minimize" class="window-control" type="button" aria-label="Minimize window"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+      <button id="window-maximize" class="window-control" type="button" aria-label="Maximize window"><svg class="ui-icon maximize-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg><svg class="ui-icon restore-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 8V5h11v11h-3M5 8h11v11H5z"/></svg></button>
+      <button id="window-close" class="window-control close-control" type="button" aria-label="Close window"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+    </div>
+  </header>
   <main id="lock-screen" class="lock-screen is-hidden">
     <section class="lock-card">
-      <img class="brand-logo lock-logo" data-brand-logo alt="Black Hole Password Manager">
-      <p class="eyebrow">PRIVATE PASSWORD VAULT</p>
-      <h1>Welcome back</h1>
-      <p class="muted">Unlock your local vault to continue.</p>
+      <img id="lock-brand-logo" class="brand-logo lock-logo" data-brand-logo alt="Black Hole Password Manager">
+      <div id="lock-entry-icon" class="lock-entry-icon is-hidden" aria-hidden="true"><svg class="lock-entry-fallback" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-3 3"/></svg></div>
+      <p id="lock-eyebrow" class="eyebrow">PRIVATE PASSWORD VAULT</p>
+      <h1 id="lock-title">Welcome back</h1>
+      <p id="lock-copy" class="muted">Unlock your vault to continue.</p>
       <form id="unlock-form" class="stack-form">
         <label for="master-password">Master password</label>
         <div class="password-input-wrap">
@@ -27,6 +36,29 @@
         <p id="unlock-error" class="form-error" aria-live="polite"></p>
         <button class="primary-button wide-button" type="submit">Unlock vault</button>
       </form>
+      <form id="setup-form" class="stack-form is-hidden">
+        <label for="setup-password">Create master password</label>
+        <input id="setup-password" type="password" autocomplete="new-password" minlength="12" required>
+        <label for="setup-confirm">Confirm master password</label>
+        <input id="setup-confirm" type="password" autocomplete="new-password" minlength="12" required>
+        <label for="setup-location">Vault file location <span class="optional-label">optional</span></label>
+        <div class="password-input-wrap"><input id="setup-location" readonly placeholder="Black Hole app data folder"><button id="choose-folder-button" class="text-button" type="button">Browse</button></div>
+        <p class="muted password-guidance">Use at least 12 characters.</p>
+        <p id="setup-error" class="form-error" aria-live="polite"></p>
+        <button class="primary-button wide-button" type="submit">Create vault</button>
+        <button id="show-import-vault" class="quiet-button wide-button" type="button">Import an existing vault</button>
+      </form>
+      <form id="import-vault-form" class="stack-form is-hidden">
+        <label for="import-vault-path">Vault file</label>
+        <div class="password-input-wrap"><input id="import-vault-path" readonly required><button id="choose-vault-button" class="text-button" type="button">Browse</button></div>
+        <label for="import-sync-key">Sync key</label>
+        <input id="import-sync-key" autocomplete="off" required>
+        <label for="import-master-password">Master password</label>
+        <input id="import-master-password" type="password" autocomplete="current-password" required>
+        <p id="import-vault-error" class="form-error" aria-live="polite"></p>
+        <button class="primary-button wide-button" type="submit">Import and unlock</button>
+        <button id="back-to-setup" class="quiet-button wide-button" type="button">Back</button>
+      </form>
     </section>
   </main>
 
@@ -34,6 +66,7 @@
     <aside class="sidebar">
       <div class="brand-lockup">
         <img class="brand-logo" data-brand-logo alt="Black Hole">
+        <img class="brand-mark" data-brand-mark alt="Black Hole">
       </div>
       <div class="side-divider"></div>
       <button class="nav-item active" type="button" aria-current="page">
@@ -42,13 +75,8 @@
         <span id="entry-count" class="nav-count">0</span>
       </button>
       <div class="sidebar-spacer"></div>
-      <div class="privacy-card">
-        <svg class="ui-icon privacy-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><path d="M12 14.5v2"/></svg>
-        <strong>Your vault stays local</strong>
-        <p>Passwords are opened only when you reveal or copy them.</p>
-      </div>
       <button id="settings-button" class="nav-item secondary-nav" type="button">
-        <svg class="ui-icon nav-glyph" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m19.4 15 .1.1a1.8 1.8 0 1 1-2.5 2.5l-.1-.1a1.8 1.8 0 0 0-3 .9v.2a1.8 1.8 0 1 1-3.6 0v-.2a1.8 1.8 0 0 0-3-.9l-.1.1a1.8 1.8 0 1 1-2.5-2.5l.1-.1a1.8 1.8 0 0 0-.9-3h-.2a1.8 1.8 0 1 1 0-3.6h.2a1.8 1.8 0 0 0 .9-3l-.1-.1a1.8 1.8 0 1 1 2.5-2.5l.1.1a1.8 1.8 0 0 0 3-.9v-.2a1.8 1.8 0 1 1 3.6 0v.2a1.8 1.8 0 0 0 3 .9l.1-.1a1.8 1.8 0 1 1 2.5 2.5l-.1.1a1.8 1.8 0 0 0 .9 3h.2a1.8 1.8 0 1 1 0 3.6h-.2a1.8 1.8 0 0 0-.9 3Z"/></svg>
+        <svg class="ui-icon nav-glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.09a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.08a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.08a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
         <span>Settings</span>
       </button>
       <div class="sidebar-footer"><span class="status-dot"></span><span>Encrypted vault</span><span id="version-label"></span></div>
@@ -68,9 +96,6 @@
             <div id="more-menu" class="menu-popover is-hidden" role="menu">
               <button data-action="Import" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5"/><path d="M5 17v3h14v-3"/></svg> Import</button>
               <button data-action="Export" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5"/><path d="M5 17v3h14v-3"/></svg> Export</button>
-              <button data-action="Show Sync Key" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-3 3"/></svg> Show sync key</button>
-              <div class="menu-separator"></div>
-              <button data-action="Help" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9a2.5 2.5 0 1 1 4.2 1.8c-1.2 1.1-1.8 1.5-1.8 3"/><path d="M12 17.5h.01"/></svg> Help</button>
               <button data-action="About" role="menuitem" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg> About</button>
             </div>
           </div>
@@ -85,20 +110,29 @@
       <div class="main-scroll" id="main-scroll">
         <section class="page-heading">
           <div>
-            <p class="eyebrow">YOUR PRIVATE SPACE</p>
             <h1>All entries</h1>
             <p class="muted">Your logins, organized and ready when you need them.</p>
           </div>
-          <label class="sort-control">
-            <span>Sort by</span>
-            <select id="sort-select" aria-label="Sort entries">
-              <option value="default">Recently added</option>
-              <option value="a-z">Name, A to Z</option>
-              <option value="z-a">Name, Z to A</option>
-              <option value="custom">Custom order</option>
-            </select>
-            <button id="edit-order-button" class="quiet-button is-hidden" type="button">Edit order</button>
-          </label>
+          <div class="heading-tools">
+            <aside id="legacy-encryption-warning" class="legacy-encryption-warning is-hidden" aria-live="polite">
+              <svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 2.8 20h18.4L12 3Z"/><path d="M12 9v5m0 3h.01"/></svg>
+              <span>Older encryption</span>
+              <button id="review-encryption-button" type="button">Review</button>
+            </aside>
+            <label class="sort-control">
+              <span>Sort by</span>
+              <span class="select-wrap">
+                <select id="sort-select" aria-label="Sort entries">
+                  <option value="default">Recently added</option>
+                  <option value="a-z">Name, A to Z</option>
+                  <option value="z-a">Name, Z to A</option>
+                  <option value="custom">Custom order</option>
+                </select>
+                <svg class="ui-icon select-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>
+              </span>
+              <button id="edit-order-button" class="quiet-button is-hidden" type="button">Edit order</button>
+            </label>
+          </div>
         </section>
         <section id="entry-grid" class="entry-grid" aria-live="polite"></section>
         <div id="loading-state" class="loading-state is-hidden"><span class="spinner"></span> Loading entries...</div>
@@ -138,6 +172,7 @@
       <div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button id="save-entry-button" class="primary-button" type="submit">Save entry</button></div>
     </form>
   </dialog>
+  <input id="icon-file-input" class="is-hidden" type="file" accept="image/*">
 
   <dialog id="notes-dialog" class="app-dialog notes-dialog">
     <div class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">ENTRY NOTES</p><h2 id="notes-title"></h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p id="notes-body" class="notes-body"></p><div class="dialog-actions"><button class="primary-button dialog-close" type="button">Done</button></div></div>
@@ -154,6 +189,67 @@
       </div>
     </div>
   </dialog>
+  <dialog id="settings-dialog" class="app-dialog settings-dialog">
+    <div class="dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow">PREFERENCES</p><h2>Settings</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <section class="settings-section"><h3>Appearance</h3><label class="setting-row"><span>Theme</span><span class="select-wrap settings-theme-wrap"><select id="settings-theme"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select><svg class="ui-icon select-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg></span></label></section>
+      <section class="settings-section"><h3>Startup</h3><label class="setting-toggle"><span><strong>Launch with Windows</strong><small>Open Black Hole when you sign in.</small></span><input id="setting-launch" type="checkbox"></label><label class="setting-toggle"><span><strong>Minimize to tray</strong><small>Keep the app running when the window closes.</small></span><input id="setting-tray" type="checkbox"></label><label class="setting-toggle"><span><strong>Check for updates on startup</strong><small>Check for a newer release when Black Hole opens.</small></span><input id="setting-updates" type="checkbox"></label></section>
+      <section class="settings-section"><h3>Updates</h3><div class="settings-actions"><button id="check-updates-button" class="quiet-button" type="button">Check now</button><button id="open-release-button" class="quiet-button is-hidden" type="button">View latest release</button></div><p id="update-status" class="muted update-status" aria-live="polite"></p></section>
+      <section class="settings-section"><h3>Vault</h3><div class="settings-actions"><button id="settings-sync-key" class="quiet-button" type="button">Show sync key</button><button id="settings-change-password" class="quiet-button" type="button">Change master password</button></div></section>
+      <section class="settings-section"><h3>Data encryption</h3><p id="encryption-status" class="muted update-status" aria-live="polite"></p><div id="encryption-upgrade-options" class="is-hidden"><label class="setting-toggle"><span><strong>Export a legacy backup first</strong><small>Save a version 1 .singularity copy before conversion.</small></span><input id="backup-before-encryption" type="checkbox" checked></label><button id="settings-encrypt-vault" class="quiet-button" type="button">Encrypt usernames and notes</button></div></section>
+      <section class="settings-section danger-section"><h3>Reset</h3><p class="muted">Reset preferences and saved icons. Your vault database is kept.</p><button id="settings-reset" class="danger-button" type="button">Reset app settings</button></section>
+      <p id="settings-error" class="form-error" aria-live="polite"></p>
+    </div>
+  </dialog>
+  <dialog id="sync-key-dialog" class="app-dialog compact-dialog">
+    <form id="sync-key-form" class="dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow">VAULT ACCESS</p><h2>Show sync key</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p class="muted">Enter your master password to reveal this key.</p><label for="sync-verify-password">Master password</label><input id="sync-verify-password" type="password" autocomplete="current-password"><p id="sync-key-error" class="form-error" aria-live="polite"></p>
+      <div id="sync-key-result" class="sync-key-result is-hidden"><label for="sync-key-value">Sync key</label><input id="sync-key-value" readonly><button id="copy-sync-key" class="quiet-button" type="button">Copy key</button></div>
+      <div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button id="reveal-sync-key" class="primary-button" type="submit">Verify and show</button></div>
+    </form>
+  </dialog>
+  <dialog id="change-password-dialog" class="app-dialog compact-dialog">
+    <form id="change-password-form" class="dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow">SECURITY</p><h2>Change master password</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <label for="current-master-password">Current password</label><input id="current-master-password" type="password" autocomplete="current-password" required>
+      <label for="new-master-password">New password</label><input id="new-master-password" type="password" autocomplete="new-password" minlength="12" required>
+      <label for="confirm-master-password">Confirm new password</label><input id="confirm-master-password" type="password" autocomplete="new-password" minlength="12" required>
+      <p id="change-password-error" class="form-error" aria-live="polite"></p><div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button class="primary-button" type="submit">Update password</button></div>
+    </form>
+  </dialog>
+  <dialog id="reset-dialog" class="app-dialog compact-dialog">
+    <form id="reset-form" class="dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow">RESET PREFERENCES</p><h2>Reset app settings?</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p class="muted">This clears preferences and saved icons. Your vault database stays intact.</p><label for="reset-master-password">Master password</label><input id="reset-master-password" type="password" autocomplete="current-password"><p id="reset-error" class="form-error" aria-live="polite"></p><div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button class="danger-button" type="submit">Reset settings</button></div>
+    </form>
+  </dialog>
+  <dialog id="about-dialog" class="app-dialog about-dialog">
+    <div class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">BLACK HOLE</p><h2>About</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p id="about-version" class="muted"></p><pre id="about-license" class="license-text"></pre><div class="dialog-actions"><button class="primary-button dialog-close" type="button">Done</button></div></div>
+  </dialog>
+  <dialog id="confirm-dialog" class="app-dialog confirm-dialog">
+    <div class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">CONFIRM ACTION</p><h2 id="confirm-title">Are you sure?</h2></div><button id="confirm-close" class="icon-button" type="button" aria-label="Cancel"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p id="confirm-copy" class="muted"></p><div class="dialog-actions"><button id="confirm-cancel" class="quiet-button" type="button">Cancel</button><button id="confirm-accept" class="danger-button" type="button">Delete entry</button></div></div>
+  </dialog>
+  <dialog id="import-dialog" class="app-dialog compact-dialog">
+    <div class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">BRING YOUR DATA</p><h2>Import</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p class="muted">Choose what you want to bring into this vault.</p><div class="settings-actions import-actions"><button id="import-spreadsheet-button" class="quiet-button" type="button">Passwords from CSV or Excel</button><button id="import-icons-button" class="quiet-button" type="button">Icon pack (.hawking)</button><button id="import-singularity-button" class="quiet-button" type="button">Export from a vault file</button></div><p id="import-error" class="form-error" aria-live="polite"></p><div class="dialog-actions"><button class="quiet-button dialog-close" type="button">Close</button></div></div>
+  </dialog>
+  <dialog id="column-map-dialog" class="app-dialog compact-dialog">
+    <form id="column-map-form" class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">IMPORT SPREADSHEET</p><h2>Match columns</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><label for="map-title">Entry name</label><select id="map-title" required></select><label for="map-username">Username</label><select id="map-username"></select><label for="map-password">Password</label><select id="map-password"></select><label for="map-notes">Notes</label><select id="map-notes"></select><p id="column-map-error" class="form-error" aria-live="polite"></p><div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button class="primary-button" type="submit">Import entries</button></div></form>
+  </dialog>
+  <dialog id="export-dialog" class="app-dialog compact-dialog">
+    <form id="export-form" class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">SAVE A COPY</p><h2>Export vault</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p class="export-warning">Exports contain readable passwords. Keep the downloaded file secure.</p><label for="export-format">File format</label><select id="export-format"><option value="csv">CSV spreadsheet</option><option value="xlsx">Excel spreadsheet</option><option value="ods">OpenDocument spreadsheet</option><option value="txt">Text document</option><option value="docx">Word document</option><option value="odt">OpenDocument text</option><option value="odp">OpenDocument presentation</option><option value="pptx">PowerPoint presentation</option><option value="singularity">Black Hole database</option><option value="hawking">Icon pack</option></select><label for="export-master-password">Master password</label><input id="export-master-password" type="password" autocomplete="current-password" required><p id="export-error" class="form-error" aria-live="polite"></p><div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button class="primary-button" type="submit">Create download</button></div></form>
+  </dialog>
+  <dialog id="singularity-dialog" class="app-dialog compact-dialog">
+    <form id="singularity-form" class="dialog-content"><div class="dialog-heading"><div><p class="eyebrow">VAULT FILE EXPORT</p><h2>Export from vault file</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p class="muted">Enter the sync key and master password used by this Black Hole vault file.</p><label for="singularity-path">Vault file</label><div class="password-input-wrap"><input id="singularity-path" readonly required><button id="choose-singularity-button" class="text-button" type="button">Browse</button></div><label for="singularity-sync-key">Sync key</label><input id="singularity-sync-key" required><label for="singularity-password">Master password</label><input id="singularity-password" type="password" autocomplete="current-password" required><label for="singularity-format">Export format</label><select id="singularity-format"><option value="csv">CSV spreadsheet</option><option value="xlsx">Excel spreadsheet</option><option value="ods">OpenDocument spreadsheet</option><option value="txt">Text document</option><option value="docx">Word document</option><option value="odt">OpenDocument text</option><option value="odp">OpenDocument presentation</option><option value="pptx">PowerPoint presentation</option></select><p id="singularity-error" class="form-error" aria-live="polite"></p><div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button class="primary-button" type="submit">Create download</button></div></form>
+  </dialog>
+  <div class="window-resize-handle resize-top" data-resize-edge="top" aria-hidden="true"></div>
+  <div class="window-resize-handle resize-right" data-resize-edge="right" aria-hidden="true"></div>
+  <div class="window-resize-handle resize-bottom" data-resize-edge="bottom" aria-hidden="true"></div>
+  <div class="window-resize-handle resize-left" data-resize-edge="left" aria-hidden="true"></div>
+  <div class="window-resize-handle resize-top-left" data-resize-edge="top-left" aria-hidden="true"></div>
+  <div class="window-resize-handle resize-top-right" data-resize-edge="top-right" aria-hidden="true"></div>
+  <div class="window-resize-handle resize-bottom-right" data-resize-edge="bottom-right" aria-hidden="true"></div>
+  <div class="window-resize-handle resize-bottom-left" data-resize-edge="bottom-left" aria-hidden="true"></div>
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 </body>
 </html>

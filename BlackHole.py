@@ -1,5 +1,7 @@
 import datetime
 import base64
+import csv
+import io
 import mimetypes
 import os
 import shutil
@@ -398,7 +400,7 @@ FONT_LIGHT = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-Light.ttf")
 FONT_ITALIC = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-Italic.ttf")
 FONT_SEMIBOLD = os.path.join(SCRIPT_DIR, "Fonts", "Nunito-SemiBold.ttf")
 LICENSE_TEXT = os.path.join(SCRIPT_DIR, "LICENSE.txt")
-VERSION = "1.12.1"
+VERSION = "2.0.0"
 # Load all the font files for Tkinter (on Windows)
 if platform.system() == "Windows":
     fonts = [FONT_REGULAR, FONT_MEDIUM, FONT_BOLD, FONT_LIGHT, FONT_ITALIC, FONT_SEMIBOLD]
@@ -559,6 +561,7 @@ class PasswordManager(ctk.CTk):
         self.c = None
         self.authenticated = False
         self.ui_built = False
+        self.needs_setup = False
         self.in_singularity_export = False
         # load settings
         self.settings = {"master_password_set": False}
@@ -595,30 +598,9 @@ class PasswordManager(ctk.CTk):
         # Initialize DB early (titles are plaintext)
         if self.db_path:
             self._init_db()
-        # Check if setup is needed
-        if not self.settings.get("master_password_set", False) or not self.db_path:
-            success = self._show_setup_modal()
-            if success:
-                self.authenticated = True
-        else:
-            if not ('--minimize' in sys.argv and self.settings.get("minimize_to_tray", False)):
-                success = self._show_master_password_modal()
-                if success:
-                    self.authenticated = True
-            else:
-                success = True # Delay auth
-                self.authenticated = False
-        if not success:
-            self.destroy()
-            sys.exit()
-        if self.authenticated:
-            self._build_ui()
-            if not self.webview_mode:
-                self.deiconify()
-            if platform.system() == "Windows" and not self.webview_mode:
-                self.after(250, lambda: self.state('zoomed'))
-            self.load_cards()
-            self.ui_built = True
+        # Authentication and first-run setup are presented by the WebView UI.
+        # Keep the Tk root as a hidden backend only; never show a second app window.
+        self.needs_setup = not self.settings.get("master_password_set", False) or not self.db_path
         # Tray setup
         if platform.system() == "Windows":
             self.hwnd = None
@@ -749,8 +731,12 @@ class PasswordManager(ctk.CTk):
     def restore_from_tray(self):
         if self.webview_mode and self.webview_window is not None:
             try:
-                self.webview_window.restore()
+                _center_webview_lock_window(self.webview_window)
                 self.webview_window.show()
+                _center_webview_lock_window(self.webview_window)
+                if getattr(self, "_webview_api", None) is not None:
+                    self._webview_api._is_maximized = False
+                self.webview_window.run_js("window.setWindowMaximized && window.setWindowMaximized(false)")
             except Exception:
                 pass
             return
@@ -799,6 +785,24 @@ class PasswordManager(ctk.CTk):
             return False
 
     def copy_pinned(self, id_):
+        if self.webview_mode:
+            if self.webview_window is not None:
+                try:
+                    self.authenticated = False
+                    self.fernet = None
+                    if getattr(self, "_webview_api", None) is not None:
+                        self._webview_api._pending_spreadsheet = None
+                    _center_webview_lock_window(self.webview_window)
+                    self.webview_window.show()
+                    _center_webview_lock_window(self.webview_window)
+                    if getattr(self, "_webview_api", None) is not None:
+                        self._webview_api._is_maximized = False
+                    self.webview_window.run_js(
+                        f"window.setWindowMaximized && window.setWindowMaximized(false); window.lockVault && window.lockVault(); window.requestTrayUnlock && window.requestTrayUnlock({int(id_)})"
+                    )
+                except Exception:
+                    pass
+            return
         # Use master-password verification and show icon in the modal when copying from tray
         if self._verify_master_password(icon_id=id_):
             row = self.c.execute("SELECT title, password FROM passwords WHERE id=?", (id_,)).fetchone()
@@ -1170,6 +1174,8 @@ class PasswordManager(ctk.CTk):
     def _verify_master_password(self, icon_id=None):
         if getattr(self, 'in_singularity_export', False):
             return True
+        if self.webview_mode:
+            return bool(self.authenticated and self.fernet is not None)
         popup = ctk.CTkToplevel(self)
         popup.grab_set()
         popup.title("Black Hole - Master Password")
@@ -1291,8 +1297,13 @@ class PasswordManager(ctk.CTk):
         return not closed_by_user["val"] and verified
     # --- Initialize DB ---
     def _init_db(self):
+        had_passwords_table = False
         self.conn = sqlite3.connect(self.db_path)
         self.c = self.conn.cursor()
+        self.c.execute("PRAGMA secure_delete=ON")
+        had_passwords_table = self.c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='passwords'"
+        ).fetchone() is not None
         self.c.execute('''
             CREATE TABLE IF NOT EXISTS passwords (
                 id INTEGER PRIMARY KEY,
@@ -1302,6 +1313,17 @@ class PasswordManager(ctk.CTk):
                 notes TEXT
             )
         ''')
+        self.c.execute('''
+            CREATE TABLE IF NOT EXISTS vault_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        ''')
+        self.c.execute(
+            "INSERT OR IGNORE INTO vault_metadata (key, value) VALUES ('encryption_version', ?)",
+            ("1" if had_passwords_table else "2",),
+        )
+        self.conn.commit()
         # Migration: Drop icon_path column if it exists from old databases
         try:
             self.c.execute("PRAGMA table_info(passwords)")
@@ -1330,6 +1352,120 @@ class PasswordManager(ctk.CTk):
             self._cleanup_orphaned_icons()
         except Exception:
             pass
+        self._finish_vault_encryption_cleanup()
+
+    def _vault_encryption_version(self):
+        if self.c is None:
+            return 1
+        try:
+            row = self.c.execute(
+                "SELECT value FROM vault_metadata WHERE key='encryption_version'"
+            ).fetchone()
+        except sqlite3.Error:
+            return 1
+        if not row:
+            return 1
+        try:
+            version = int(row[0])
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("This vault has an invalid encryption version marker.") from error
+        if version not in (1, 2):
+            raise RuntimeError(f"This vault uses unsupported encryption version {version}.")
+        return version
+
+    def _set_vault_encryption_version(self, version):
+        if version not in (1, 2) or self.c is None or self.conn is None:
+            raise ValueError("Unsupported vault encryption version.")
+        self.c.execute(
+            "INSERT OR REPLACE INTO vault_metadata (key, value) VALUES ('encryption_version', ?)",
+            (str(version),),
+        )
+        self.conn.commit()
+
+    def _vault_encryption_cleanup_pending(self):
+        if self.c is None:
+            return False
+        try:
+            row = self.c.execute(
+                "SELECT value FROM vault_metadata WHERE key='encryption_cleanup_pending'"
+            ).fetchone()
+            return bool(row and row[0] == "1")
+        except sqlite3.Error:
+            return False
+
+    def _finish_vault_encryption_cleanup(self):
+        if not self._vault_encryption_cleanup_pending():
+            return True
+        try:
+            self.c.execute("PRAGMA secure_delete=ON")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.conn.execute("VACUUM")
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.c.execute(
+                "UPDATE vault_metadata SET value='0' WHERE key='encryption_cleanup_pending'"
+            )
+            self.conn.commit()
+            return True
+        except Exception as error:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            _bootstrap_log(f"Vault encryption cleanup will be retried: {error}")
+            return False
+
+    def _encrypt_vault_field(self, value, always=False, version=None):
+        value = "" if value is None else str(value)
+        encryption_version = self._vault_encryption_version() if version is None else version
+        if not value or (not always and encryption_version < 2):
+            return value
+        if self.fernet is None:
+            raise RuntimeError("Unlock the vault before encrypting its fields.")
+        return self.fernet.encrypt(value.encode("utf-8")).decode("ascii")
+
+    def _decrypt_vault_field(self, value, always=False, version=None):
+        if value is None or value == "":
+            return ""
+        encryption_version = self._vault_encryption_version() if version is None else version
+        if not always and encryption_version < 2:
+            return str(value)
+        if self.fernet is None:
+            raise RuntimeError("Unlock the vault before decrypting its fields.")
+        return self.fernet.decrypt(str(value).encode("ascii")).decode("utf-8")
+
+    def _decode_vault_entry_fields(self, title, username, password, notes, version=None):
+        version = self._vault_encryption_version() if version is None else version
+        return (
+            "" if title is None else str(title),
+            self._decrypt_vault_field(username, version=version),
+            self._decrypt_vault_field(password, always=True, version=version),
+            self._decrypt_vault_field(notes, version=version),
+        )
+
+    def _fernet_valid_for_vault(self, candidate):
+        verification = self.settings.get("verification")
+        try:
+            if verification:
+                return candidate.decrypt(verification.encode("ascii")) == b"VERIFICATION"
+            version = self._vault_encryption_version()
+            if version >= 2:
+                rows = self.c.execute(
+                    "SELECT username, password, notes FROM passwords WHERE "
+                    "COALESCE(username, '') != '' OR COALESCE(password, '') != '' OR COALESCE(notes, '') != '' LIMIT 1"
+                ).fetchone()
+            else:
+                rows = self.c.execute(
+                    "SELECT password FROM passwords WHERE password IS NOT NULL AND password != '' LIMIT 1"
+                ).fetchone()
+            if not rows:
+                return False
+            token = next((value for value in rows if value), None)
+            if token is None:
+                return False
+            candidate.decrypt(str(token).encode("ascii"))
+            return True
+        except Exception:
+            return False
     def _cleanup_orphaned_icons(self):
         """Remove image files in `stored_icons_path` that are not associated with any password id in the DB."""
         try:
@@ -1461,7 +1597,7 @@ class PasswordManager(ctk.CTk):
         ).pack(side="left", padx=4)
         self.more_actions = ctk.CTkOptionMenu(
             actions,
-            values=["Import", "Export", "Show Sync Key", "Help", "About"],
+            values=["Import", "Export", "Show Sync Key", "About"],
             command=self._handle_more_action,
             width=108,
             height=34,
@@ -1607,6 +1743,8 @@ class PasswordManager(ctk.CTk):
     def _hide_webview_to_tray(self):
         self.authenticated = False
         self.fernet = None
+        if getattr(self, "_webview_api", None) is not None:
+            self._webview_api._pending_spreadsheet = None
         if self.webview_window is not None:
             try:
                 self.webview_window.run_js("window.lockVault && window.lockVault()")
@@ -1627,12 +1765,20 @@ class PasswordManager(ctk.CTk):
             except Exception:
                 pass
 
+    def _open_web_dialog(self, action):
+        if self.webview_window is None or not self.webview_loaded:
+            return False
+        try:
+            self.webview_window.run_js(f"window.openAction && window.openAction({json.dumps(str(action))})")
+            return True
+        except Exception:
+            return False
+
     def _handle_more_action(self, action):
         actions = {
             "Import": self.import_popup,
             "Export": self.export_popup,
             "Show Sync Key": self.reshow_sync_key_display_popup,
-            "Help": self.show_help,
             "About": self.show_about,
         }
         if action in actions:
@@ -1790,6 +1936,9 @@ class PasswordManager(ctk.CTk):
                 self.back_to_top_btn.place(relx=0.5, rely=0.95, anchor="center")
         step()
     def import_popup(self):
+        if self.webview_mode:
+            self._open_web_dialog("Import")
+            return
         popup = ctk.CTkToplevel(self)
         popup.title("Import")
         popup.configure(fg_color=BG)
@@ -1879,9 +2028,12 @@ class PasswordManager(ctk.CTk):
                 user = row[user_col] if user_col and user_col in row else ""
                 pwd = row[pwd_col] if pwd_col and pwd_col in row else ""
                 notes = row[notes_col] if notes_col and notes_col in row else ""
-                enc_pwd = self.fernet.encrypt(str(pwd).encode()).decode() if pwd else ""
+                version = self._vault_encryption_version()
+                enc_user = self._encrypt_vault_field(str(user), version=version)
+                enc_pwd = self._encrypt_vault_field(str(pwd), always=True, version=version)
+                enc_notes = self._encrypt_vault_field(str(notes), version=version)
                 self.c.execute("INSERT INTO passwords (title, username, password, notes) VALUES (?, ?, ?, ?)",
-                               (str(title), str(user), enc_pwd, str(notes)))
+                               (str(title), enc_user, enc_pwd, enc_notes))
                 self.conn.commit()
                 count += 1
                 if self.order_mode == "custom":
@@ -1898,7 +2050,7 @@ class PasswordManager(ctk.CTk):
     def decode_singularity(self):
         file_path = filedialog.askopenfilename(
             title="Select Singularity Vault",
-            filetypes=[("Singularity Vault", "*.singularity")]
+            filetypes=[("Black Hole Vaults", "*.singularity *.singularity2")]
         )
         if not file_path:
             return
@@ -1954,13 +2106,30 @@ class PasswordManager(ctk.CTk):
                 return
             foreign_fernet = self.fernet
 
-            # 3. Quick sanity test: try to decrypt one password from the singularity DB
+            # 3. Quick sanity test against an encrypted field in the vault.
             temp_conn = sqlite3.connect(file_path)
             temp_c = temp_conn.cursor()
-            row = temp_c.execute("SELECT password FROM passwords WHERE password IS NOT NULL LIMIT 1").fetchone()
+            metadata = temp_c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vault_metadata'"
+            ).fetchone()
+            version_row = temp_c.execute(
+                "SELECT value FROM vault_metadata WHERE key='encryption_version'"
+            ).fetchone() if metadata else None
+            foreign_version = int(version_row[0]) if version_row else 1
+            if foreign_version >= 2:
+                row = temp_c.execute(
+                    "SELECT username, password, notes FROM passwords WHERE "
+                    "COALESCE(username, '') != '' OR COALESCE(password, '') != '' OR COALESCE(notes, '') != '' LIMIT 1"
+                ).fetchone()
+                token = next((value for value in row if value), None) if row else None
+            else:
+                row = temp_c.execute(
+                    "SELECT password FROM passwords WHERE password IS NOT NULL AND password != '' LIMIT 1"
+                ).fetchone()
+                token = row[0] if row else None
             temp_conn.close()
-            if row and row[0]:
-                foreign_fernet.decrypt(row[0].encode())  # will raise if wrong key
+            if token:
+                foreign_fernet.decrypt(token.encode())  # will raise if wrong key
 
             success = True
         except Exception as e:
@@ -2067,6 +2236,9 @@ class PasswordManager(ctk.CTk):
             progress_popup.destroy()
     # --- Settings Popup ---
     def show_settings_popup(self):
+        if self.webview_mode:
+            self._open_web_dialog("Settings")
+            return
         popup = ctk.CTkToplevel(self)
         popup.grab_set()
         popup.title("Settings")
@@ -2101,6 +2273,22 @@ class PasswordManager(ctk.CTk):
         ctk.CTkButton(frame, text="Show Sync Key", command = self.reshow_sync_key_display_popup, fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=120).pack(pady=10, padx=10)
         ctk.CTkButton(frame, text="Import Icon Bundle", command=self.import_icon_bundle, fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=120).pack(pady=10, padx=10)
         ctk.CTkButton(frame, text="Change Master Password", command=self.change_master_password, fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM).pack(pady=8)
+        if self._vault_encryption_version() < 2:
+            def upgrade_encryption():
+                if not messagebox.askyesno(
+                    "Encrypt usernames and notes",
+                    "This encrypts usernames and notes in the database. Make a safe backup first. Older Black Hole versions will not read the upgraded vault correctly.",
+                    parent=popup,
+                ):
+                    return
+                api = getattr(self, "_webview_api", None)
+                result = api.upgradeVaultEncryption() if api is not None else {"ok": False}
+                if result.get("ok"):
+                    messagebox.showinfo("Encryption upgraded", "Usernames and notes are now encrypted.", parent=popup)
+                    popup.destroy()
+                else:
+                    messagebox.showerror("Encryption failed", result.get("error", "Could not encrypt the vault."), parent=popup)
+            ctk.CTkButton(frame, text="Encrypt usernames and notes", command=upgrade_encryption, fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM).pack(pady=8)
         ctk.CTkButton(frame, text="About", command=self.show_about, fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=120).pack(pady=10, padx=10)
         ctk.CTkButton(frame, text="Check for Updates", command=lambda: self.check_for_update(False), fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=120).pack(pady=10, padx=10)
         ctk.CTkButton(frame, text="Reset", command=self.reset_app, fg_color="#ff4d4d", text_color=BG, hover_color="#ff0000", width=120).pack(pady=10, padx=10)
@@ -2108,6 +2296,9 @@ class PasswordManager(ctk.CTk):
         safe_modal(popup)
         self.wait_window(popup)
     def reshow_sync_key_display_popup(self):
+        if self.webview_mode:
+            self._open_web_dialog("Show Sync Key")
+            return
         if not self._verify_master_password():
             return
         if self.salt is None:
@@ -2188,6 +2379,8 @@ class PasswordManager(ctk.CTk):
                     _bootstrap_log("Startup registry entry not present")
         except Exception as e:
             _bootstrap_log(f"toggle_startup registry op failed: {e}")
+            if self.webview_mode:
+                raise RuntimeError(f"Failed to update startup setting: {e}")
             try:
                 messagebox.showerror("Error", f"Failed to update startup setting: {e}")
             except Exception:
@@ -2311,6 +2504,7 @@ class PasswordManager(ctk.CTk):
     def _rebuild_cards(self):
         """Internal method that rebuilds the cards grid"""
         search_term = self.search_var.get().strip().lower()
+        version = self._vault_encryption_version()
         if self.order_mode == "default":
             self.c.execute("SELECT id, title, username, password, notes FROM passwords ORDER BY id DESC")
         elif self.order_mode == "a-z":
@@ -2361,7 +2555,8 @@ class PasswordManager(ctk.CTk):
         except OSError:
             icon_filenames = set()
         for i, row in enumerate(rows):
-            id_, title, user, pwd_enc, notes = row
+            id_, title, user_enc, pwd_enc, notes_enc = row
+            user = self._decrypt_vault_field(user_enc, version=version)
             title = title or "(No title)"
             icon_path = next(
                 (
@@ -2455,7 +2650,7 @@ class PasswordManager(ctk.CTk):
             password_label.pack(fill="x", pady=2)
 
             def copy_password(enc):
-                pwd = self.fernet.decrypt(enc.encode()).decode() if enc else ""
+                pwd = self._decrypt_vault_field(enc, always=True, version=version)
                 copy_text(pwd, "Password copied!")
 
             password_label.bind("<Button-1>", lambda e, enc=pwd_enc: copy_password(enc))
@@ -2466,7 +2661,7 @@ class PasswordManager(ctk.CTk):
                     label.configure(text="Password  ********")
                     shown[0] = False
                     return
-                password = self.fernet.decrypt(enc.encode()).decode() if enc else ""
+                password = self._decrypt_vault_field(enc, always=True, version=version)
                 label.configure(text=f"Password  {password or '(empty)'}")
                 shown[0] = True
 
@@ -2475,13 +2670,14 @@ class PasswordManager(ctk.CTk):
             button_width = max(48, (card_width - 48) // 4)
             for button_col in range(4):
                 button_frame.grid_columnconfigure(button_col, weight=1)
-            def show_notes(n=notes):
-                messagebox.showinfo("Notes", n or "No notes", parent=self)
+            def show_notes(encrypted_notes=notes_enc):
+                notes = self._decrypt_vault_field(encrypted_notes, version=version)
+                messagebox.showinfo("Notes", notes or "No notes", parent=self)
 
             buttons = [
                 ("Show", lambda enc=pwd_enc, label=password_label, shown=is_shown: toggle_password(enc, label, shown), ACCENT, BG),
                 ("Edit", lambda entry_id=id_: self.edit_card_popup(entry_id), None, None),
-                ("Notes", lambda entry_notes=notes: show_notes(entry_notes), None, None),
+                ("Notes", lambda entry_notes=notes_enc: show_notes(entry_notes), None, None),
                 ("Delete", lambda entry_id=id_: self.delete_card(entry_id), "#7a2d2d", BG),
             ]
             for button_col, (label, command, fg_color, text_color) in enumerate(buttons):
@@ -2553,9 +2749,12 @@ class PasswordManager(ctk.CTk):
         if not row:
             messagebox.showerror("Error", "Entry not found.")
             return
-        title, user, pwd_enc, notes = row
+        title, user_enc, pwd_enc, notes_enc = row
+        version = self._vault_encryption_version()
+        user = self._decrypt_vault_field(user_enc, version=version)
+        notes = self._decrypt_vault_field(notes_enc, version=version)
         try:
-            pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
+            pwd = self._decrypt_vault_field(pwd_enc, always=True, version=version)
         except Exception:
             pwd = ""
         popup = ctk.CTkToplevel(self)
@@ -2757,9 +2956,11 @@ class PasswordManager(ctk.CTk):
         if id_ in self.pinned:
             pinned_var.select()
         def save_card():
-            enc_pwd = self.fernet.encrypt(pwd_var.get().encode()).decode() if pwd_var.get() else ""
+            enc_user = self._encrypt_vault_field(user_var.get(), version=version)
+            enc_pwd = self._encrypt_vault_field(pwd_var.get(), always=True, version=version)
+            enc_notes = self._encrypt_vault_field(notes_var.get(), version=version)
             self.c.execute("UPDATE passwords SET title=?, username=?, password=?, notes=? WHERE id=?",
-                           (title_var.get(), user_var.get(), enc_pwd, notes_var.get(), id_))
+                           (title_var.get(), enc_user, enc_pwd, enc_notes, id_))
             self.conn.commit()
             if pinned_var.get():
                 if id_ not in self.pinned:
@@ -2886,6 +3087,9 @@ class PasswordManager(ctk.CTk):
         self.wait_window(popup)
     # --- Export ---
     def export_popup(self):
+        if self.webview_mode:
+            self._open_web_dialog("Export")
+            return
         popup = ctk.CTkToplevel(self)
         popup.title("Export Passwords")
         popup.configure(fg_color=BG)
@@ -2932,7 +3136,8 @@ class PasswordManager(ctk.CTk):
         ctk.CTkButton(icon_export, text="Export Icon Bundle", command=self.export_icons,
                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=180).pack(pady=5)
         db_export = add_section(export_frame, "Database")
-        ctk.CTkButton(db_export, text=".singularity", command=self.export_singularity,
+        vault_extension = ".singularity2" if self._vault_encryption_version() >= 2 else ".singularity"
+        ctk.CTkButton(db_export, text=f"Vault export ({vault_extension})", command=self.export_singularity,
                       fg_color=ACCENT, text_color=BG, hover_color=ACCENT_DIM, width=180).pack(pady=5)
         ctk.CTkButton(popup, text="Cancel", command=popup.destroy, fg_color="#3a3a3a", width=120).pack(pady=12)
         def fix_scrollable_frame(sf):
@@ -2948,11 +3153,7 @@ class PasswordManager(ctk.CTk):
             return
         doc = Document()
         for row in self.c.execute("SELECT title, username, password, notes FROM passwords"):
-            title, user, pwd_enc, notes = row
-            try:
-                pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            except Exception:
-                pwd = ""
+            title, user, pwd, notes = self._decode_vault_entry_fields(*row)
             doc.add_paragraph(f"Title: {title}")
             doc.add_paragraph(f"Username: {user}")
             doc.add_paragraph(f"Password: {pwd}")
@@ -2967,11 +3168,7 @@ class PasswordManager(ctk.CTk):
             return
         odt = OpenDocumentText()
         for row in self.c.execute("SELECT title, username, password, notes FROM passwords"):
-            title, user, pwd_enc, notes = row
-            try:
-                pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            except Exception:
-                pwd = ""
+            title, user, pwd, notes = self._decode_vault_entry_fields(*row)
             for text in [f"Title: {title}", f"Username: {user}", f"Password: {pwd}", f"Notes: {notes}", "-"*30]:
                 p = P(text=text)
                 odt.text.addElement(p)
@@ -2986,11 +3183,7 @@ class PasswordManager(ctk.CTk):
         if path:
             with open(path, "w", encoding="utf-8") as f:
                 for row in self.c.execute("SELECT title, username, password, notes FROM passwords"):
-                    title, user, pwd_enc, notes = row
-                    try:
-                        pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-                    except Exception:
-                        pwd = ""
+                    title, user, pwd, notes = self._decode_vault_entry_fields(*row)
                     f.write(f"Title: {title}\n")
                     f.write(f"Username: {user}\n")
                     f.write(f"Password: {pwd}\n")
@@ -3004,11 +3197,7 @@ class PasswordManager(ctk.CTk):
         ws = wb.active
         ws.append(["Title", "Username", "Password", "Notes"])
         for row in self.c.execute("SELECT title, username, password, notes FROM passwords"):
-            title, user, pwd_enc, notes = row
-            try:
-                pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            except Exception:
-                pwd = ""
+            title, user, pwd, notes = self._decode_vault_entry_fields(*row)
             ws.append([title, user, pwd, notes])
         path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel","*.xlsx")])
         if path:
@@ -3028,11 +3217,7 @@ class PasswordManager(ctk.CTk):
             header_row.addElement(cell)
         table.addElement(header_row)
         for row in self.c.execute("SELECT title, username, password, notes FROM passwords"):
-            title, user, pwd_enc, notes = row
-            try:
-                pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            except Exception:
-                pwd = ""
+            title, user, pwd, notes = self._decode_vault_entry_fields(*row)
             data_row = TableRow()
             for value in [title, user, pwd, notes]:
                 cell = TableCell()
@@ -3049,11 +3234,7 @@ class PasswordManager(ctk.CTk):
             return
         data = []
         for row in self.c.execute("SELECT title, username, password, notes FROM passwords"):
-            title, user, pwd_enc, notes = row
-            try:
-                pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            except Exception:
-                pwd = ""
+            title, user, pwd, notes = self._decode_vault_entry_fields(*row)
             data.append({"Title": title, "Username": user, "Password": pwd, "Notes": notes})
         df = pd.DataFrame(data)
         path = filedialog.asksaveasfilename(defaultextension=".csv", filetypes=[("CSV","*.csv")])
@@ -3069,10 +3250,7 @@ class PasswordManager(ctk.CTk):
         rows = self.c.execute("SELECT id, title, username, password, notes FROM passwords").fetchall()
         for row in rows:
             id_, title, user, pwd_enc, notes = row
-            try:
-                pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            except Exception:
-                pwd = ""
+            title, user, pwd, notes = self._decode_vault_entry_fields(title, user, pwd_enc, notes)
             page = Page(masterpagename="Default")
             doc.presentation.addElement(page)
             # Search for icon by file name
@@ -3107,10 +3285,7 @@ class PasswordManager(ctk.CTk):
         rows = self.c.execute("SELECT id, title, username, password, notes FROM passwords").fetchall()
         for row in rows:
             id_, title, user, pwd_enc, notes = row
-            try:
-                pwd = self.fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            except Exception:
-                pwd = ""
+            title, user, pwd, notes = self._decode_vault_entry_fields(title, user, pwd_enc, notes)
             slide_layout = prs.slide_layouts[6] # blank slide
             slide = prs.slides.add_slide(slide_layout)
             # Search for icon by file name
@@ -3138,8 +3313,10 @@ class PasswordManager(ctk.CTk):
         if not self.db_path or not os.path.exists(self.db_path):
             messagebox.showerror("Error", "Database file not found.")
             return
-        path = filedialog.asksaveasfilename(defaultextension=".singularity",
-                                             filetypes=[("Singularity Vault", "*.singularity")])
+        extension = ".singularity2" if self._vault_encryption_version() >= 2 else ".singularity"
+        label = "Black Hole v2 Vault" if extension == ".singularity2" else "Black Hole Legacy Vault"
+        path = filedialog.asksaveasfilename(defaultextension=extension,
+                                             filetypes=[(label, f"*{extension}")])
         if not path:
             return
         try:
@@ -3175,6 +3352,9 @@ class PasswordManager(ctk.CTk):
         webbrowser.open_new(help_url)
     #--- About Popup ---
     def show_about(self):
+        if self.webview_mode:
+            self._open_web_dialog("About")
+            return
         popup = ctk.CTkToplevel(self)
         popup.title("About Black Hole")
         popup.configure(fg_color=BG)
@@ -3216,6 +3396,10 @@ class PasswordManager(ctk.CTk):
         safe_modal(popup)
         self.wait_window(popup)
     def reset_app(self):
+        if self.webview_mode:
+            if self.webview_window is not None and self.webview_loaded:
+                self.webview_window.run_js("window.openResetDialog && window.openResetDialog()")
+            return
         if not messagebox.askyesno("Confirm Reset", "Are you sure you want to reset the app? This will delete settings and stored icons, but not the database."):
             return
         if not self._verify_master_password():
@@ -3266,6 +3450,10 @@ class PasswordManager(ctk.CTk):
         except Exception as e:
             print(f"Update check failed: {e}")
     def change_master_password(self):
+        if self.webview_mode:
+            if self.webview_window is not None and self.webview_loaded:
+                self.webview_window.run_js("window.openChangePassword && window.openChangePassword()")
+            return
         if not self._verify_master_password():
             return
         popup = ctk.CTkToplevel(self)
@@ -3310,27 +3498,47 @@ class PasswordManager(ctk.CTk):
         progress_popup.title("Re-encrypting")
         progress_popup.configure(fg_color=BG)
         progress_popup.resizable(False, False)
-        ctk.CTkLabel(progress_popup, text="Re-encrypting passwords...", text_color=TEXT).pack(pady=10)
+        ctk.CTkLabel(progress_popup, text="Re-encrypting vault fields...", text_color=TEXT).pack(pady=10)
         progress_bar = ctk.CTkProgressBar(progress_popup, mode="determinate", width=300)
         progress_bar.pack(pady=10)
         progress_bar.set(0)
         safe_modal(progress_popup)
         count = self.c.execute("SELECT COUNT(*) FROM passwords").fetchone()[0]
-        if count == 0:
-            progress_popup.destroy()
-            messagebox.showinfo("Success", "Master password changed (no entries to re-encrypt).")
-            return
-        step = 1.0 / count
+        version = self._vault_encryption_version()
         current = 0
-        rows = self.c.execute("SELECT id, password FROM passwords").fetchall()
-        for id_, pwd_enc in rows:
-            pwd = old_fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
-            new_enc = new_fernet.encrypt(pwd.encode()).decode() if pwd else ""
-            self.c.execute("UPDATE passwords SET password=? WHERE id=?", (new_enc, id_))
-            current += step
-            progress_bar.set(current)
-            progress_popup.update()
-        self.conn.commit()
+        last_id = 0
+        try:
+            self.c.execute("BEGIN IMMEDIATE")
+            while True:
+                rows = self.c.execute(
+                    "SELECT id, username, password, notes FROM passwords "
+                    "WHERE id>? ORDER BY id LIMIT 100", (last_id,)
+                ).fetchall()
+                if not rows:
+                    break
+                updates = []
+                for id_, username, pwd_enc, notes in rows:
+                    last_id = id_
+                    if version >= 2:
+                        username = old_fernet.decrypt(username.encode()).decode() if username else ""
+                        notes = old_fernet.decrypt(notes.encode()).decode() if notes else ""
+                        username = new_fernet.encrypt(username.encode()).decode() if username else ""
+                        notes = new_fernet.encrypt(notes.encode()).decode() if notes else ""
+                    password = old_fernet.decrypt(pwd_enc.encode()).decode() if pwd_enc else ""
+                    password = new_fernet.encrypt(password.encode()).decode() if password else ""
+                    updates.append((username, password, notes, id_))
+                    current += 1
+                self.conn.executemany(
+                    "UPDATE passwords SET username=?, password=?, notes=? WHERE id=?", updates
+                )
+                progress_bar.set(min(1, current / count))
+                progress_popup.update_idletasks()
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            progress_popup.destroy()
+            messagebox.showerror("Error", "The vault could not be re-encrypted. The original vault is still available.")
+            return
         new_verif = new_fernet.encrypt(b"VERIFICATION").decode()
         self.settings["verification"] = new_verif
         self._save_settings()
@@ -3447,6 +3655,7 @@ class WebViewApi:
     def __init__(self, app):
         # pywebview introspects public attributes; exposing the app also exposes its native window.
         self._app = app
+        self._is_maximized = False
 
     def _call_on_tk(self, callback):
         if threading.get_ident() == self._app._tk_thread_id:
@@ -3487,11 +3696,796 @@ class WebViewApi:
         def get_status():
             return {
                 "locked": not self._app.authenticated,
+                "needsSetup": self._app.needs_setup,
                 "theme": self._app.settings.get("theme", "dark"),
                 "orderMode": self._app.order_mode,
                 "version": VERSION,
+                "encryptionVersion": self._app._vault_encryption_version(),
+                "encryptionCleanupPending": self._app._vault_encryption_cleanup_pending(),
             }
         return self._call_on_tk(get_status)
+
+    def createVault(self, password, confirmation, directory=""):
+        def create_vault():
+            if not self._app.needs_setup:
+                return {"ok": False, "error": "A vault is already configured."}
+            if not isinstance(password, str) or len(password) < 12:
+                return {"ok": False, "error": "Use a master password with at least 12 characters."}
+            if password != confirmation:
+                return {"ok": False, "error": "The passwords do not match."}
+            if directory:
+                if not isinstance(directory, str) or len(directory) > 32768:
+                    return {"ok": False, "error": "Choose a valid folder."}
+                db_path = os.path.join(os.path.abspath(directory), "BlackHolePasswords.db")
+            else:
+                db_path = self._app.db_path or os.path.join(app_data_dir, "BlackHolePasswords.db")
+            os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+            if os.path.exists(db_path):
+                try:
+                    existing = sqlite3.connect(db_path)
+                    row = existing.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='passwords'"
+                    ).fetchone()
+                    has_rows = bool(row and existing.execute("SELECT 1 FROM passwords LIMIT 1").fetchone())
+                    existing.close()
+                except sqlite3.Error:
+                    return {"ok": False, "error": "The existing database cannot be opened. Choose an existing vault to import."}
+                if has_rows:
+                    return {"ok": False, "error": "A database already exists here. Import that vault or move the file first."}
+            try:
+                self._app.db_path = db_path
+                if self._app.conn is not None:
+                    self._app.conn.close()
+                self._app._init_db()
+                self._app._set_vault_encryption_version(2)
+                self._app.salt = os.urandom(16)
+                self._app.fernet = Fernet(derive_key(password, self._app.salt))
+                self._app.settings.update({
+                    "salt": urlsafe_b64encode(self._app.salt).decode("ascii"),
+                    "verification": self._app.fernet.encrypt(b"VERIFICATION").decode("ascii"),
+                    "db_path": self._app.db_path,
+                    "master_password_set": True,
+                })
+                self._app._save_settings()
+                self._app.authenticated = True
+                self._app.needs_setup = False
+                self._app.ui_built = True
+                return {"ok": True}
+            except Exception as error:
+                return {"ok": False, "error": f"Could not create the vault: {error}"}
+        return self._call_on_tk(create_vault)
+
+    def chooseVaultFile(self):
+        def choose_file():
+            return filedialog.askopenfilename(
+                title="Choose an existing Black Hole vault",
+                filetypes=[("Vault databases", "*.db *.singularity *.singularity2"), ("All files", "*.*")],
+                parent=self._app,
+            )
+        return self._call_on_tk(choose_file)
+
+    def chooseVaultFolder(self):
+        def choose_folder():
+            return filedialog.askdirectory(
+                title="Choose where to save the vault database",
+                parent=self._app,
+            )
+        return self._call_on_tk(choose_folder)
+
+    def importVault(self, path, sync_key, password):
+        def import_vault():
+            if not isinstance(path, str) or not path or len(path) > 32768:
+                return {"ok": False, "error": "Choose a valid vault file."}
+            try:
+                salt = urlsafe_b64decode(str(sync_key).encode("ascii"))
+                if len(salt) != 16:
+                    raise ValueError("The sync key must contain a 16-byte salt.")
+                fernet = Fernet(derive_key(str(password), salt))
+                imported = sqlite3.connect(path)
+                table = imported.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='passwords'"
+                ).fetchone()
+                if not table:
+                    raise ValueError("This file does not contain a Black Hole vault.")
+                metadata_table = imported.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vault_metadata'"
+                ).fetchone()
+                version_row = imported.execute(
+                    "SELECT value FROM vault_metadata WHERE key='encryption_version'"
+                ).fetchone() if metadata_table else None
+                imported_version = int(version_row[0]) if version_row else 1
+                if imported_version >= 2:
+                    row = imported.execute(
+                        "SELECT username, password, notes FROM passwords WHERE "
+                        "COALESCE(username, '') != '' OR COALESCE(password, '') != '' OR COALESCE(notes, '') != '' LIMIT 1"
+                    ).fetchone()
+                    if row:
+                        encrypted_sample = next((value for value in row if value), None)
+                        if encrypted_sample:
+                            fernet.decrypt(encrypted_sample.encode())
+                else:
+                    row = imported.execute(
+                        "SELECT password FROM passwords WHERE password IS NOT NULL AND password != '' LIMIT 1"
+                    ).fetchone()
+                    if row:
+                        fernet.decrypt(row[0].encode())
+                imported.close()
+                if self._app.conn is not None:
+                    self._app.conn.close()
+                self._app.db_path = os.path.abspath(path)
+                self._app.salt = salt
+                self._app.fernet = fernet
+                self._app.settings.update({
+                    "salt": urlsafe_b64encode(salt).decode("ascii"),
+                    "verification": fernet.encrypt(b"VERIFICATION").decode("ascii"),
+                    "db_path": self._app.db_path,
+                    "master_password_set": True,
+                })
+                self._app._init_db()
+                self._app._save_settings()
+                self._app.authenticated = True
+                self._app.needs_setup = False
+                self._app.ui_built = True
+                return {"ok": True}
+            except Exception as error:
+                try:
+                    imported.close()
+                except Exception:
+                    pass
+                return {"ok": False, "error": str(error) if isinstance(error, ValueError) else "The sync key or master password is incorrect."}
+        return self._call_on_tk(import_vault)
+
+    def verifyMasterPassword(self, password):
+        def verify_password():
+            if not self._app.authenticated or not isinstance(password, str) or self._app.salt is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            try:
+                candidate = Fernet(derive_key(password, self._app.salt))
+                if not self._app._fernet_valid_for_vault(candidate):
+                    raise ValueError("Verification failed")
+                return {"ok": True}
+            except Exception:
+                return {"ok": False, "error": "Incorrect master password."}
+        return self._call_on_tk(verify_password)
+
+    def getSyncKey(self, password):
+        def get_sync_key():
+            if not self._app.authenticated or self._app.salt is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            try:
+                candidate = Fernet(derive_key(str(password), self._app.salt))
+                if not self._app._fernet_valid_for_vault(candidate):
+                    raise ValueError("Verification failed")
+                return {"ok": True, "key": urlsafe_b64encode(self._app.salt).decode("ascii")}
+            except Exception:
+                return {"ok": False, "error": "Incorrect master password."}
+        return self._call_on_tk(get_sync_key)
+
+    def copyText(self, value):
+        if not isinstance(value, str) or len(value) > 4096:
+            return {"ok": False, "error": "Invalid clipboard text."}
+        def copy_text():
+            if not self._app.authenticated:
+                return {"ok": False, "error": "Unlock the vault first."}
+            return {"ok": self._app._copy_to_clipboard(value)}
+        return self._call_on_tk(copy_text)
+
+    def changeMasterPassword(self, current_password, new_password, confirmation):
+        def change_password():
+            if not self._app.authenticated or self._app.fernet is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            if not isinstance(new_password, str) or len(new_password) < 12 or len(new_password) > 4096:
+                return {"ok": False, "error": "Use a master password with at least 12 characters."}
+            if new_password != confirmation:
+                return {"ok": False, "error": "The new passwords do not match."}
+            if not isinstance(current_password, str) or len(current_password) > 4096:
+                return {"ok": False, "error": "Incorrect current master password."}
+            try:
+                app = self._app
+                old_fernet = Fernet(derive_key(current_password, app.salt))
+                if not app._fernet_valid_for_vault(old_fernet):
+                    raise ValueError("Verification failed")
+                new_fernet = Fernet(derive_key(new_password, app.salt))
+                version = app._vault_encryption_version()
+                app.c.execute("BEGIN IMMEDIATE")
+                last_id = 0
+                while True:
+                    rows = app.c.execute(
+                        "SELECT id, username, password, notes FROM passwords "
+                        "WHERE id>? ORDER BY id LIMIT 100", (last_id,)
+                    ).fetchall()
+                    if not rows:
+                        break
+                    updates = []
+                    for entry_id, username, encrypted, notes in rows:
+                        last_id = entry_id
+                        if version >= 2:
+                            username = old_fernet.decrypt(username.encode()).decode() if username else ""
+                            notes = old_fernet.decrypt(notes.encode()).decode() if notes else ""
+                            username = new_fernet.encrypt(username.encode()).decode() if username else ""
+                            notes = new_fernet.encrypt(notes.encode()).decode() if notes else ""
+                        clear_password = old_fernet.decrypt(encrypted.encode()).decode() if encrypted else ""
+                        encrypted_password = new_fernet.encrypt(clear_password.encode()).decode() if clear_password else ""
+                        updates.append((username, encrypted_password, notes, entry_id))
+                    app.conn.executemany(
+                        "UPDATE passwords SET username=?, password=?, notes=? WHERE id=?",
+                        updates,
+                    )
+                app.conn.commit()
+                self._app.settings["verification"] = new_fernet.encrypt(b"VERIFICATION").decode("ascii")
+                self._app._save_settings()
+                self._app.fernet = new_fernet
+                return {"ok": True}
+            except Exception:
+                self._app.conn.rollback()
+                return {"ok": False, "error": "The current master password is incorrect, or the vault could not be updated."}
+        return self._call_on_tk(change_password)
+
+    def resetApp(self, password):
+        def reset_app():
+            if not self._app.authenticated or self._app.salt is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            try:
+                candidate = Fernet(derive_key(str(password), self._app.salt))
+                if not self._app._fernet_valid_for_vault(candidate):
+                    raise ValueError("Verification failed")
+            except Exception:
+                return {"ok": False, "error": "Incorrect master password."}
+            if self._app.conn is not None:
+                self._app.conn.close()
+                self._app.conn = None
+                self._app.c = None
+            for target in (settings_path, order_path, pinned_path):
+                try:
+                    os.remove(target)
+                except FileNotFoundError:
+                    pass
+            shutil.rmtree(stored_icons_path, ignore_errors=True)
+            self._app.after(0, self._app.exit_app)
+            return {"ok": True}
+        return self._call_on_tk(reset_app)
+
+    def getSettings(self):
+        def get_settings():
+            return {
+                "launchWithWindows": bool(self._app.settings.get("launch_with_windows", False)),
+                "minimizeToTray": bool(self._app.settings.get("minimize_to_tray", False)),
+                "checkUpdates": bool(self._app.settings.get("check_updates_on_startup", True)),
+                "theme": self._app.settings.get("theme", "system"),
+                "encryptionVersion": self._app._vault_encryption_version(),
+                "encryptionCleanupPending": self._app._vault_encryption_cleanup_pending(),
+            }
+        return self._call_on_tk(get_settings)
+
+    def upgradeVaultEncryption(self):
+        def upgrade_vault():
+            app = self._app
+            if not app.authenticated or app.fernet is None or app.conn is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            if app._vault_encryption_version() >= 2:
+                return {"ok": True, "alreadyUpgraded": True}
+            try:
+                app.c.execute("PRAGMA secure_delete=ON")
+                app.c.execute("BEGIN IMMEDIATE")
+                app.c.execute(
+                    "INSERT OR REPLACE INTO vault_metadata (key, value) VALUES ('encryption_version', '2')"
+                )
+                app.c.execute(
+                    "INSERT OR REPLACE INTO vault_metadata (key, value) VALUES ('encryption_cleanup_pending', '1')"
+                )
+                last_id = 0
+                while True:
+                    rows = app.c.execute(
+                        "SELECT id, username, notes FROM passwords "
+                        "WHERE id>? ORDER BY id LIMIT 100", (last_id,)
+                    ).fetchall()
+                    if not rows:
+                        break
+                    updates = []
+                    for entry_id, username, notes in rows:
+                        last_id = entry_id
+                        encrypted_username = app._encrypt_vault_field(username, version=2)
+                        encrypted_notes = app._encrypt_vault_field(notes, version=2)
+                        updates.append((encrypted_username, encrypted_notes, entry_id))
+                    app.c.executemany(
+                        "UPDATE passwords SET username=?, notes=? WHERE id=?",
+                        updates,
+                    )
+                app.conn.commit()
+                cleaned = app._finish_vault_encryption_cleanup()
+                return {"ok": True, "encryptionVersion": 2, "cleanupPending": not cleaned}
+            except Exception as error:
+                try:
+                    app.conn.rollback()
+                except Exception:
+                    pass
+                _bootstrap_log(f"Vault field encryption upgrade failed: {error}")
+                return {
+                    "ok": False,
+                    "error": "Could not safely finish encrypting the vault. Your original vault remains available; try again after closing other apps using it.",
+                }
+        return self._call_on_tk(upgrade_vault)
+
+    def exportLegacyVaultBackup(self):
+        def export_backup():
+            app = self._app
+            if not app.authenticated or app.conn is None or app.db_path is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            if app._vault_encryption_version() >= 2:
+                return {"ok": False, "error": "This vault is already using the newer format."}
+            path = filedialog.asksaveasfilename(
+                title="Export a legacy backup before conversion",
+                initialfile=f"{os.path.splitext(os.path.basename(app.db_path))[0]}-legacy.singularity",
+                defaultextension=".singularity",
+                filetypes=[("Black Hole legacy vault", "*.singularity")],
+                parent=app,
+            )
+            if not path:
+                return {"ok": False, "cancelled": True}
+            if os.path.splitext(path)[1].lower() != ".singularity":
+                return {"ok": False, "error": "Choose a .singularity file for the legacy backup."}
+            if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(app.db_path)):
+                return {"ok": False, "error": "The backup must not overwrite the open vault."}
+
+            temporary_path = None
+            destination = None
+            try:
+                backup_directory = os.path.dirname(os.path.abspath(path))
+                descriptor, temporary_path = tempfile.mkstemp(
+                    prefix=".BlackHole-legacy-backup-",
+                    suffix=".tmp",
+                    dir=backup_directory,
+                )
+                os.close(descriptor)
+                destination = sqlite3.connect(temporary_path)
+                app.conn.backup(destination)
+                destination.close()
+                destination = None
+                os.replace(temporary_path, path)
+                temporary_path = None
+                return {"ok": True}
+            except Exception as error:
+                _bootstrap_log(f"Legacy vault backup failed: {error}")
+                return {"ok": False, "error": "Could not create the legacy backup. The vault was not converted."}
+            finally:
+                if destination is not None:
+                    destination.close()
+                if temporary_path and os.path.exists(temporary_path):
+                    try:
+                        os.remove(temporary_path)
+                    except OSError as error:
+                        _bootstrap_log(f"Could not remove temporary legacy backup: {error}")
+        return self._call_on_tk(export_backup)
+
+    def updateSetting(self, name, value):
+        def update_setting():
+            if name == "launchWithWindows":
+                self._app.settings["launch_with_windows"] = bool(value)
+                self._app.toggle_startup(bool(value))
+            elif name == "minimizeToTray":
+                self._app.settings["minimize_to_tray"] = bool(value)
+                if self._app.settings.get("launch_with_windows", False):
+                    self._app.toggle_startup(True)
+            elif name == "checkUpdates":
+                self._app.settings["check_updates_on_startup"] = bool(value)
+            elif name == "theme" and value in ("system", "dark", "light"):
+                self._app.settings["theme"] = value
+                self._app._apply_theme(value)
+            else:
+                return {"ok": False, "error": "Unknown setting."}
+            self._app._save_settings()
+            return {"ok": True}
+        return self._call_on_tk(update_setting)
+
+    def selectSpreadsheet(self):
+        def select_spreadsheet():
+            if not self._app.authenticated:
+                return {"ok": False, "error": "Unlock the vault first."}
+            path = filedialog.askopenfilename(
+                title="Choose a password spreadsheet",
+                filetypes=[("CSV or Excel", "*.csv *.xlsx"), ("All files", "*.*")],
+                parent=self._app,
+            )
+            if not path:
+                return {"ok": False, "cancelled": True}
+            try:
+                if os.path.getsize(path) > 50 * 1024 * 1024:
+                    raise ValueError("Choose a spreadsheet smaller than 50 MB.")
+                extension = os.path.splitext(path)[1].lower()
+                frame = pd.read_excel(path) if extension == ".xlsx" else pd.read_csv(path)
+                if len(frame.columns) > 200 or len(frame.index) > 100000:
+                    raise ValueError("The spreadsheet is too large to import (limit: 100,000 rows and 200 columns).")
+                columns = [str(column) for column in frame.columns]
+                if not columns:
+                    raise ValueError("The spreadsheet does not contain any columns.")
+                self._pending_spreadsheet = frame
+                return {"ok": True, "columns": columns}
+            except Exception as error:
+                return {"ok": False, "error": f"Could not read spreadsheet: {error}"}
+        return self._call_on_tk(select_spreadsheet)
+
+    def importSpreadsheet(self, mapping):
+        def import_spreadsheet():
+            if not self._app.authenticated or self._app.fernet is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            frame = getattr(self, "_pending_spreadsheet", None)
+            if frame is None or not isinstance(mapping, dict):
+                return {"ok": False, "error": "Choose a spreadsheet first."}
+            columns = {str(column) for column in frame.columns}
+            title_column = mapping.get("title")
+            if title_column not in columns:
+                return {"ok": False, "error": "Choose the column that contains entry names."}
+            selected = {key: value if value in columns else None for key, value in mapping.items()}
+            count = 0
+            new_ids = []
+            try:
+                for _, row in frame.iterrows():
+                    title = row[selected["title"]]
+                    if pd.isna(title) or not str(title).strip():
+                        continue
+                    def cell(field):
+                        column = selected.get(field)
+                        value = row[column] if column else ""
+                        return "" if pd.isna(value) else str(value)
+                    username = cell("username")
+                    password = cell("password")
+                    notes = cell("notes")
+                    version = self._app._vault_encryption_version()
+                    encrypted_username = self._app._encrypt_vault_field(username[:4096], version=version)
+                    encrypted = self._app._encrypt_vault_field(password[:16384], always=True, version=version)
+                    encrypted_notes = self._app._encrypt_vault_field(notes[:64000], version=version)
+                    self._app.c.execute(
+                        "INSERT INTO passwords (title, username, password, notes) VALUES (?, ?, ?, ?)",
+                        (str(title).strip()[:500], encrypted_username, encrypted, encrypted_notes),
+                    )
+                    count += 1
+                    if self._app.order_mode == "custom":
+                        new_ids.append(self._app.c.lastrowid)
+                self._app.conn.commit()
+                if new_ids:
+                    self._app.custom_order.extend(new_ids)
+                    self._app._save_order()
+                self._pending_spreadsheet = None
+                return {"ok": True, "count": count}
+            except Exception as error:
+                self._app.conn.rollback()
+                return {"ok": False, "error": f"Could not import spreadsheet: {error}"}
+        return self._call_on_tk(import_spreadsheet)
+
+    def importIconBundle(self):
+        def import_icon_bundle():
+            if not self._app.authenticated:
+                return {"ok": False, "error": "Unlock the vault first."}
+            path = filedialog.askopenfilename(
+                title="Choose an icon pack",
+                filetypes=[("Black Hole icon pack", "*.hawking"), ("Zip archive", "*.zip")],
+                parent=self._app,
+            )
+            if not path:
+                return {"ok": False, "cancelled": True}
+            destination = os.path.abspath(stored_icons_path)
+            count = 0
+            try:
+                os.makedirs(destination, exist_ok=True)
+                with zipfile.ZipFile(path, "r") as archive:
+                    members = [item for item in archive.infolist() if not item.is_dir()]
+                    if len(members) > 2000:
+                        raise ValueError("The icon pack contains too many files (limit: 2,000).")
+                    total_size = sum(item.file_size for item in members)
+                    if total_size > 64 * 1024 * 1024:
+                        raise ValueError("The icon pack is too large (limit: 64 MB unpacked).")
+                    for member in members:
+                        normalized = member.filename.replace("\\", "/")
+                        if "/" in normalized or normalized in ("", ".", ".."):
+                            raise ValueError("The icon pack contains an invalid file name.")
+                        stem, extension = os.path.splitext(normalized)
+                        if extension.lower() not in (".png", ".jpg", ".jpeg") or not stem.isdigit():
+                            continue
+                        target = os.path.abspath(os.path.join(destination, normalized))
+                        if os.path.commonpath((destination, target)) != destination:
+                            raise ValueError("The icon pack contains an invalid file path.")
+                        with archive.open(member, "r") as source, open(target, "wb") as output:
+                            shutil.copyfileobj(source, output, length=1024 * 1024)
+                        count += 1
+                self._app._cleanup_orphaned_icons()
+                return {"ok": True, "count": count}
+            except Exception as error:
+                return {"ok": False, "error": f"Could not import icon pack: {error}"}
+        return self._call_on_tk(import_icon_bundle)
+
+    def chooseSingularityFile(self):
+        def choose_file():
+            return filedialog.askopenfilename(
+                title="Choose a Black Hole vault file",
+                filetypes=[("Black Hole vaults", "*.singularity *.singularity2"), ("All files", "*.*")],
+                parent=self._app,
+            )
+        return self._call_on_tk(choose_file)
+
+    def exportForeignVault(self, path, sync_key, password, export_format):
+        def export_foreign_vault():
+            if not self._app.authenticated or not isinstance(path, str) or not path:
+                return {"ok": False, "error": "Choose a valid Black Hole vault file."}
+            try:
+                salt = urlsafe_b64decode(str(sync_key).encode("ascii"))
+                if len(salt) != 16:
+                    raise ValueError("The sync key is invalid.")
+                fernet = Fernet(derive_key(str(password), salt))
+                foreign_conn = sqlite3.connect(path)
+                foreign_cursor = foreign_conn.cursor()
+                table = foreign_cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='passwords'"
+                ).fetchone()
+                if not table:
+                    foreign_conn.close()
+                    return {"ok": False, "error": "This file does not contain a Black Hole vault."}
+                metadata = foreign_cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vault_metadata'"
+                ).fetchone()
+                version_row = foreign_cursor.execute(
+                    "SELECT value FROM vault_metadata WHERE key='encryption_version'"
+                ).fetchone() if metadata else None
+                foreign_version = int(version_row[0]) if version_row else 1
+                if foreign_version >= 2:
+                    row = foreign_cursor.execute(
+                        "SELECT username, password, notes FROM passwords WHERE "
+                        "COALESCE(username, '') != '' OR COALESCE(password, '') != '' OR COALESCE(notes, '') != '' LIMIT 1"
+                    ).fetchone()
+                    if row:
+                        token = next((value for value in row if value), None)
+                        if token:
+                            fernet.decrypt(token.encode())
+                else:
+                    row = foreign_cursor.execute(
+                        "SELECT password FROM passwords WHERE password IS NOT NULL AND password != '' LIMIT 1"
+                    ).fetchone()
+                    if row:
+                        fernet.decrypt(row[0].encode())
+            except Exception:
+                try:
+                    foreign_conn.close()
+                except Exception:
+                    pass
+                return {"ok": False, "error": "The sync key or master password is incorrect, or the file is invalid."}
+
+            old_conn, old_cursor, old_db_path = self._app.conn, self._app.c, self._app.db_path
+            old_fernet, old_salt = self._app.fernet, self._app.salt
+            had_verification = "verification" in self._app.settings
+            old_verification = self._app.settings.get("verification")
+            try:
+                self._app.conn = foreign_conn
+                self._app.c = foreign_cursor
+                self._app.db_path = path
+                self._app.fernet = fernet
+                self._app.salt = salt
+                self._app.settings["verification"] = fernet.encrypt(b"VERIFICATION").decode("ascii")
+                return self.exportVault(export_format, password)
+            finally:
+                try:
+                    foreign_conn.close()
+                except Exception:
+                    pass
+                self._app.conn, self._app.c, self._app.db_path = old_conn, old_cursor, old_db_path
+                self._app.fernet, self._app.salt = old_fernet, old_salt
+                if had_verification:
+                    self._app.settings["verification"] = old_verification
+                else:
+                    self._app.settings.pop("verification", None)
+        return self._call_on_tk(export_foreign_vault)
+
+    def exportVault(self, export_format, password):
+        def export_vault():
+            if not self._app.authenticated or self._app.fernet is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            try:
+                candidate = Fernet(derive_key(str(password), self._app.salt))
+                if not self._app._fernet_valid_for_vault(candidate):
+                    raise ValueError("Verification failed")
+            except Exception:
+                return {"ok": False, "error": "Incorrect master password."}
+            if export_format not in ("csv", "xlsx", "ods", "txt", "docx", "odt", "odp", "pptx", "singularity", "hawking"):
+                return {"ok": False, "error": "Unsupported export format."}
+            try:
+                vault_extension = ".singularity2" if self._app._vault_encryption_version() >= 2 else ".singularity"
+                extensions = {"csv": ".csv", "xlsx": ".xlsx", "ods": ".ods", "txt": ".txt", "docx": ".docx",
+                              "odt": ".odt", "odp": ".odp", "pptx": ".pptx",
+                              "singularity": vault_extension, "hawking": ".hawking"}
+                if export_format == "singularity":
+                    with tempfile.NamedTemporaryFile(suffix=vault_extension, delete=False) as temporary:
+                        temp_path = temporary.name
+                    try:
+                        destination = sqlite3.connect(temp_path)
+                        self._app.conn.backup(destination)
+                        destination.close()
+                        with open(temp_path, "rb") as exported:
+                            payload = exported.read()
+                    finally:
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+                elif export_format == "hawking":
+                    buffer = io.BytesIO()
+                    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                        for filename in os.listdir(stored_icons_path):
+                            full_path = os.path.join(stored_icons_path, filename)
+                            if os.path.isfile(full_path) and os.path.splitext(filename)[1].lower() in (".png", ".jpg", ".jpeg"):
+                                archive.write(full_path, arcname=filename)
+                    payload = buffer.getvalue()
+                elif export_format in ("ods", "odt", "odp", "pptx"):
+                    method_name = {"ods": "export_ods", "odt": "export_odt",
+                                   "odp": "export_odp", "pptx": "export_pptx"}[export_format]
+                    file_descriptor, temp_path = tempfile.mkstemp(suffix=extensions[export_format])
+                    os.close(file_descriptor)
+                    os.remove(temp_path)
+                    original_save_dialog = filedialog.asksaveasfilename
+                    original_showinfo = messagebox.showinfo
+                    original_showerror = messagebox.showerror
+                    try:
+                        filedialog.asksaveasfilename = lambda **kwargs: temp_path
+                        messagebox.showinfo = lambda *args, **kwargs: None
+                        messagebox.showerror = lambda *args, **kwargs: None
+                        getattr(self._app, method_name)()
+                        if not os.path.isfile(temp_path):
+                            return {"ok": False, "error": "The export file was not created."}
+                        with open(temp_path, "rb") as exported:
+                            payload = exported.read()
+                    finally:
+                        filedialog.asksaveasfilename = original_save_dialog
+                        messagebox.showinfo = original_showinfo
+                        messagebox.showerror = original_showerror
+                        try:
+                            os.remove(temp_path)
+                        except OSError:
+                            pass
+                else:
+                    rows = self._app.c.execute(
+                        "SELECT title, username, password, notes FROM passwords ORDER BY id"
+                    ).fetchall()
+                    values = []
+                    version = self._app._vault_encryption_version()
+                    for title, username, encrypted, notes in rows:
+                        clear_title = "" if title is None else str(title)
+                        clear_username = self._app._decrypt_vault_field(username, version=version)
+                        clear_password = self._app._decrypt_vault_field(encrypted, always=True, version=version)
+                        clear_notes = self._app._decrypt_vault_field(notes, version=version)
+                        values.append((clear_title, clear_username, clear_password, clear_notes))
+                    if export_format == "csv":
+                        text_buffer = io.StringIO(newline="")
+                        writer = csv.writer(text_buffer)
+                        writer.writerow(("Title", "Username", "Password", "Notes"))
+                        writer.writerows(values)
+                        payload = text_buffer.getvalue().encode("utf-8-sig")
+                    elif export_format == "txt":
+                        payload = "\n\n".join(
+                            f"Title: {title}\nUsername: {username}\nPassword: {clear}\nNotes: {notes}"
+                            for title, username, clear, notes in values
+                        ).encode("utf-8")
+                    elif export_format == "xlsx":
+                        workbook = openpyxl.Workbook()
+                        sheet = workbook.active
+                        sheet.append(["Title", "Username", "Password", "Notes"])
+                        for row in values:
+                            sheet.append(row)
+                        buffer = io.BytesIO()
+                        workbook.save(buffer)
+                        payload = buffer.getvalue()
+                    else:
+                        document = Document()
+                        for title, username, clear, notes in values:
+                            document.add_paragraph(f"Title: {title}")
+                            document.add_paragraph(f"Username: {username}")
+                            document.add_paragraph(f"Password: {clear}")
+                            document.add_paragraph(f"Notes: {notes}")
+                            document.add_paragraph("-" * 30)
+                        buffer = io.BytesIO()
+                        document.save(buffer)
+                        payload = buffer.getvalue()
+                if len(payload) > 64 * 1024 * 1024:
+                    return {"ok": False, "error": "This export is too large to download from the app (64 MB limit)."}
+                filename = "BlackHolePasswords" + extensions[export_format]
+                mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                return {"ok": True, "filename": filename, "mime": mime,
+                        "data": base64.b64encode(payload).decode("ascii")}
+            except Exception as error:
+                return {"ok": False, "error": f"Could not export the vault: {error}"}
+        return self._call_on_tk(export_vault)
+
+    def getAbout(self):
+        try:
+            with open(LICENSE_TEXT, "r", encoding="utf-8") as license_file:
+                license_text = license_file.read()
+        except OSError:
+            license_text = "License information is unavailable."
+        return {"version": VERSION, "license": license_text[:200000]}
+
+    def checkForUpdates(self):
+        try:
+            request = urllib.request.Request(
+                "https://api.github.com/repos/DirectedHunt42/BlackHole/releases/latest",
+                headers={"User-Agent": "BlackHole-Password-Manager", "Accept": "application/vnd.github.v3+json"},
+            )
+            with urllib.request.urlopen(request, timeout=15) as response:
+                release = json.loads(response.read().decode("utf-8"))
+            title = str(release.get("name", "")).strip()
+            if title.lower().startswith("release "):
+                latest = title[len("Release "):].strip()
+            elif title.lower().startswith("v"):
+                latest = title[1:].strip()
+            else:
+                latest = title
+            def version_tuple(value):
+                return tuple(int(part) for part in value.strip("v").split("."))
+            available = bool(latest) and version_tuple(latest) > version_tuple(VERSION)
+            return {"ok": True, "current": VERSION, "latest": latest or VERSION,
+                    "available": available, "url": "https://github.com/DirectedHunt42/BlackHole/releases/latest"}
+        except Exception as error:
+            return {"ok": False, "error": f"Could not check for updates: {error}"}
+
+    def openReleasePage(self):
+        webbrowser.open_new("https://github.com/DirectedHunt42/BlackHole/releases/latest")
+        return {"ok": True}
+
+    def minimizeWindow(self):
+        if self._app.webview_window is not None:
+            self._app.webview_window.minimize()
+        return True
+
+    def toggleMaximizeWindow(self):
+        window = self._app.webview_window
+        if window is None:
+            return False
+        self._is_maximized = _set_webview_window_maximized(
+            window,
+            not _is_webview_window_maximized(window),
+        )
+        return self._is_maximized
+
+    def maximizeWindow(self):
+        window = self._app.webview_window
+        if window is None:
+            return False
+        self._is_maximized = _set_webview_window_maximized(window, True)
+        return self._is_maximized
+
+    def beginWindowResize(self, edge):
+        window = self._app.webview_window
+        hit_tests = {
+            "left": 10,
+            "right": 11,
+            "top": 12,
+            "top-left": 13,
+            "top-right": 14,
+            "bottom": 15,
+            "bottom-left": 16,
+            "bottom-right": 17,
+        }
+        hit_test = hit_tests.get(edge)
+        native = getattr(window, "native", None) if window is not None else None
+        if native is None or hit_test is None or self._is_maximized:
+            return False
+
+        def start_native_resize():
+            user32.ReleaseCapture()
+            user32.SendMessageW(native.Handle.ToInt32(), 0x00A1, hit_test, 0)
+
+        try:
+            if native.InvokeRequired:
+                from System import Func, Type
+
+                native.Invoke(Func[Type](start_native_resize))
+            else:
+                start_native_resize()
+            return True
+        except Exception as error:
+            _bootstrap_log(f"Could not resize the window from {edge}: {error}")
+            return False
+
+    def closeWindow(self):
+        window = self._app.webview_window
+        if window is not None:
+            window.destroy()
+        return True
 
     def unlock(self, password):
         def unlock_on_tk():
@@ -3501,16 +4495,8 @@ class WebViewApi:
                 return {"ok": False, "error": "Incorrect master password."}
             try:
                 fernet = Fernet(derive_key(password, self._app.salt))
-                verification = self._app.settings.get("verification")
-                if verification:
-                    if fernet.decrypt(verification.encode()).decode() != "VERIFICATION":
-                        raise ValueError("Verification failed")
-                elif self._app.c is not None:
-                    row = self._app.c.execute(
-                        "SELECT password FROM passwords WHERE password IS NOT NULL LIMIT 1"
-                    ).fetchone()
-                    if row and row[0]:
-                        fernet.decrypt(row[0].encode())
+                if not self._app._fernet_valid_for_vault(fernet):
+                    raise ValueError("Verification failed")
                 self._app.fernet = fernet
                 self._app.authenticated = True
                 self._app.ui_built = True
@@ -3518,6 +4504,44 @@ class WebViewApi:
             except Exception:
                 return {"ok": False, "error": "Incorrect master password."}
         return self._call_on_tk(unlock_on_tk)
+
+    def copyPinnedPasswordFromTray(self, entry_id, master_password):
+        """Verify, copy one pinned password, and hide the locked tray window."""
+        try:
+            entry_id = int(entry_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "That pinned entry is not available."}
+        if entry_id <= 0 or not isinstance(master_password, str) or len(master_password) > 4096:
+            return {"ok": False, "error": "Incorrect master password."}
+
+        def copy_from_tray():
+            if self._app.salt is None or self._app.c is None:
+                return {"ok": False, "error": "The vault is not available."}
+            try:
+                fernet = Fernet(derive_key(master_password, self._app.salt))
+                if not self._app._fernet_valid_for_vault(fernet):
+                    raise ValueError("Verification failed")
+                row = self._app.c.execute(
+                    "SELECT password FROM passwords WHERE id=?", (entry_id,)
+                ).fetchone()
+                if not row:
+                    return {"ok": False, "error": "That pinned entry is not available."}
+                encrypted_password = row[0]
+                password = fernet.decrypt(encrypted_password.encode()).decode() if encrypted_password else ""
+            except Exception:
+                return {"ok": False, "error": "Incorrect master password."}
+
+            if not self._app._copy_to_clipboard(password):
+                return {"ok": False, "error": "Could not copy the password to the clipboard."}
+
+            self._app.authenticated = False
+            self._app.fernet = None
+            self._pending_spreadsheet = None
+            if self._app.webview_window is not None:
+                self._app.webview_window.hide()
+            return {"ok": True}
+
+        return self._call_on_tk(copy_from_tray)
 
     def getEntries(self, search="", sort="default", offset=0):
         search = str(search or "")[:200].strip().lower()
@@ -3528,51 +4552,79 @@ class WebViewApi:
             offset = 0
 
         def get_entries():
-            if not self._app.authenticated or self._app.c is None:
+            app = self._app
+            if not app.authenticated or app.c is None or app.fernet is None:
                 return {"locked": True, "entries": [], "total": 0, "nextOffset": 0, "hasMore": False}
-            params = ()
-            where = ""
-            if search:
-                where = " WHERE LOWER(COALESCE(title, '')) LIKE ? OR LOWER(COALESCE(username, '')) LIKE ?"
-                needle = f"%{search}%"
-                params = (needle, needle)
-            if sort == "custom":
-                self._app.c.execute("SELECT id, title, username, notes FROM passwords" + where, params)
-                rows = self._app.c.fetchall()
-                row_by_id = {row[0]: row for row in rows}
-                order = [item for item in self._app.custom_order if item in row_by_id]
-                ordered_ids = set(order)
-                order.extend(sorted((item for item in row_by_id if item not in ordered_ids), reverse=True))
+            version = app._vault_encryption_version()
+            if not search and sort == "default":
+                total = app.c.execute("SELECT COUNT(*) FROM passwords").fetchone()[0]
+                rows = app.c.execute(
+                    "SELECT id, title, username, notes FROM passwords "
+                    "ORDER BY id DESC LIMIT 100 OFFSET ?", (offset,)
+                ).fetchall()
+            elif not search and sort == "custom":
+                ids = [row[0] for row in app.c.execute("SELECT id FROM passwords").fetchall()]
+                existing = set(ids)
+                order = [entry_id for entry_id in app.custom_order if entry_id in existing]
+                seen = set(order)
+                order.extend(sorted((entry_id for entry_id in existing if entry_id not in seen), reverse=True))
                 total = len(order)
-                rows = [row_by_id[item] for item in order[offset:offset + 100]]
+                page_ids = order[offset:offset + 100]
+                if page_ids:
+                    placeholders = ",".join("?" for _ in page_ids)
+                    row_by_id = {
+                        row[0]: row for row in app.c.execute(
+                            f"SELECT id, title, username, notes FROM passwords WHERE id IN ({placeholders})",
+                            page_ids,
+                        ).fetchall()
+                    }
+                    rows = [row_by_id[entry_id] for entry_id in page_ids if entry_id in row_by_id]
+                else:
+                    rows = []
             else:
-                order_by = {
-                    "default": "id DESC",
-                    "a-z": "LOWER(COALESCE(title, '')) ASC, id ASC",
-                    "z-a": "LOWER(COALESCE(title, '')) DESC, id DESC",
-                }[sort]
-                total = self._app.c.execute("SELECT COUNT(*) FROM passwords" + where, params).fetchone()[0]
-                self._app.c.execute(
-                    "SELECT id, title, username, notes FROM passwords" + where +
-                    f" ORDER BY {order_by} LIMIT 100 OFFSET ?",
-                    params + (offset,),
-                )
-                rows = self._app.c.fetchall()
+                raw_rows = app.c.execute(
+                    "SELECT id, title, username, notes FROM passwords"
+                ).fetchall()
+                decoded_rows = []
+                for entry_id, stored_title, stored_username, stored_notes in raw_rows:
+                    title = "" if stored_title is None else str(stored_title)
+                    username = app._decrypt_vault_field(stored_username, version=version) if search else stored_username
+                    if search and search not in title.lower() and search not in username.lower():
+                        continue
+                    decoded_rows.append((entry_id, title, username, stored_notes))
+                if sort == "a-z":
+                    decoded_rows.sort(key=lambda row: (row[1].lower(), row[0]))
+                elif sort == "z-a":
+                    decoded_rows.sort(key=lambda row: (row[1].lower(), row[0]), reverse=True)
+                elif sort == "custom":
+                    order = [entry_id for entry_id in app.custom_order]
+                    rank = {entry_id: index for index, entry_id in enumerate(order)}
+                    decoded_rows.sort(key=lambda row: (rank.get(row[0], len(rank)), -row[0]))
+                else:
+                    decoded_rows.sort(key=lambda row: row[0], reverse=True)
+                total = len(decoded_rows)
+                rows = decoded_rows[offset:offset + 100]
             try:
                 icon_names = set(os.listdir(stored_icons_path))
             except OSError:
                 icon_names = set()
-            entries = [{
-                "id": row[0],
-                "title": row[1] or "(No title)",
-                "username": row[2] or "",
-                "hasNotes": bool(row[3]),
-                "hasIcon": any(f"{row[0]}{ext}" in icon_names for ext in (".png", ".jpg", ".jpeg")),
-                "pinned": row[0] in self._app.pinned,
-            } for row in rows]
+            entries = []
+            for row in rows:
+                entry_id, title, stored_username, stored_notes = row
+                username = app._decrypt_vault_field(stored_username, version=version) if not search else stored_username
+                entries.append({
+                    "id": entry_id,
+                    "title": title or "(No title)",
+                    "username": username,
+                    "hasNotes": bool(stored_notes),
+                    "hasIcon": any(f"{entry_id}{ext}" in icon_names for ext in (".png", ".jpg", ".jpeg")),
+                    "pinned": entry_id in app.pinned,
+                })
             next_offset = offset + len(entries)
             return {"locked": False, "entries": entries, "total": total,
-                    "nextOffset": next_offset, "hasMore": next_offset < total}
+                    "nextOffset": next_offset, "hasMore": next_offset < total,
+                    "encryptionVersion": version,
+                    "encryptionCleanupPending": app._vault_encryption_cleanup_pending()}
         return self._call_on_tk(get_entries)
 
     def getEntry(self, entry_id):
@@ -3588,8 +4640,8 @@ class WebViewApi:
             ).fetchone()
             if not row:
                 raise ValueError("Entry not found.")
-            title, username, encrypted_password, notes = row
-            password = self._app.fernet.decrypt(encrypted_password.encode()).decode() if encrypted_password else ""
+            version = self._app._vault_encryption_version()
+            title, username, password, notes = self._app._decode_vault_entry_fields(*row, version=version)
             return {"id": entry_id_int, "title": title or "", "username": username or "",
                     "password": password, "notes": notes or "", "pinned": entry_id_int in self._app.pinned}
         return self._call_on_tk(get_entry)
@@ -3643,8 +4695,9 @@ class WebViewApi:
             row = self._app.c.execute("SELECT password FROM passwords WHERE id=?", (entry_id_int,)).fetchone()
             if not row:
                 raise ValueError("Entry not found.")
-            encrypted_password = row[0]
-            password = self._app.fernet.decrypt(encrypted_password.encode()).decode() if encrypted_password else ""
+            password = self._app._decrypt_vault_field(
+                row[0], always=True, version=self._app._vault_encryption_version()
+            )
             return {"password": password}
         return self._call_on_tk(get_password)
 
@@ -3655,7 +4708,9 @@ class WebViewApi:
             row = self._app.c.execute("SELECT notes FROM passwords WHERE id=?", (int(entry_id),)).fetchone()
             if not row:
                 raise ValueError("Entry not found.")
-            return {"notes": row[0] or ""}
+            return {"notes": self._app._decrypt_vault_field(
+                row[0], version=self._app._vault_encryption_version()
+            )}
         return self._call_on_tk(get_notes)
 
     def getIcon(self, entry_id):
@@ -3664,6 +4719,15 @@ class WebViewApi:
         except (TypeError, ValueError):
             return ""
         return self._call_on_tk(lambda: self._icon_data(entry_id_int) if self._app.authenticated else "")
+
+    def getPinnedIcon(self, entry_id):
+        try:
+            entry_id_int = int(entry_id)
+        except (TypeError, ValueError):
+            return ""
+        return self._call_on_tk(
+            lambda: self._icon_data(entry_id_int) if entry_id_int in self._app.pinned else ""
+        )
 
     def saveEntry(self, entry):
         if not isinstance(entry, dict):
@@ -3684,11 +4748,14 @@ class WebViewApi:
         def save_entry():
             if not self._app.authenticated or self._app.fernet is None:
                 return {"ok": False, "error": "Unlock the vault first."}
-            encrypted_password = self._app.fernet.encrypt(password.encode()).decode() if password else ""
+            version = self._app._vault_encryption_version()
+            encrypted_username = self._app._encrypt_vault_field(username, version=version)
+            encrypted_password = self._app._encrypt_vault_field(password, always=True, version=version)
+            encrypted_notes = self._app._encrypt_vault_field(notes, version=version)
             if entry_id is None:
                 self._app.c.execute(
                     "INSERT INTO passwords (title, username, password, notes) VALUES (?, ?, ?, ?)",
-                    (title, username, encrypted_password, notes),
+                    (title, encrypted_username, encrypted_password, encrypted_notes),
                 )
                 saved_id = self._app.c.lastrowid
                 if self._app.order_mode == "custom":
@@ -3699,7 +4766,7 @@ class WebViewApi:
                     return {"ok": False, "error": "Entry not found."}
                 self._app.c.execute(
                     "UPDATE passwords SET title=?, username=?, password=?, notes=? WHERE id=?",
-                    (title, username, encrypted_password, notes, entry_id),
+                    (title, encrypted_username, encrypted_password, encrypted_notes, entry_id),
                 )
                 saved_id = entry_id
             if bool(entry.get("pinned")) and saved_id not in self._app.pinned:
@@ -3740,7 +4807,10 @@ class WebViewApi:
             row = self._app.c.execute("SELECT username FROM passwords WHERE id=?", (int(entry_id),)).fetchone()
             if not row or not row[0]:
                 return {"ok": False}
-            return {"ok": self._app._copy_to_clipboard(row[0])}
+            username = self._app._decrypt_vault_field(
+                row[0], version=self._app._vault_encryption_version()
+            )
+            return {"ok": self._app._copy_to_clipboard(username)}
         return self._call_on_tk(copy_username)
 
     def copyPassword(self, entry_id):
@@ -3755,39 +4825,41 @@ class WebViewApi:
             return {"ok": self._app._copy_to_clipboard(password)}
         return self._call_on_tk(copy_password)
 
-    def chooseIcon(self, entry_id):
-        def choose_icon():
-            if not self._app.authenticated:
-                raise RuntimeError("Unlock the vault first.")
+    def saveIcon(self, entry_id, filename, image_data):
+        if not isinstance(image_data, str) or len(image_data) > 70 * 1024 * 1024:
+            return {"ok": False, "error": "Choose an image smaller than 50 MB."}
+        try:
             entry_id_int = int(entry_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid entry."}
+        def save_icon():
+            if not self._app.authenticated:
+                return {"ok": False, "error": "Unlock the vault first."}
             exists = self._app.c.execute("SELECT 1 FROM passwords WHERE id=?", (entry_id_int,)).fetchone()
             if not exists:
-                raise ValueError("Save the entry before adding an icon.")
-            patterns = " ".join(f"*{extension}" for extension in sorted(Image.registered_extensions()))
-            file_path = filedialog.askopenfilename(
-                title="Choose an entry icon",
-                filetypes=[("Supported image files", patterns), ("All files", "*.*")],
-                parent=self._app,
-            )
-            if not file_path:
-                return False
-            if os.path.getsize(file_path) > 50 * 1024 * 1024:
-                raise ValueError("Choose an image smaller than 50 MB.")
-            with Image.open(file_path) as source_image:
-                source_image.seek(0)
-                if source_image.width * source_image.height > 40_000_000:
-                    raise ValueError("Choose an image with 40 megapixels or fewer.")
-                image = ImageOps.exif_transpose(source_image)
-                image.thumbnail((350, 350), getattr(Image, "Resampling", Image).LANCZOS)
-                image = image.convert("RGBA")
-            target = os.path.join(stored_icons_path, f"{entry_id_int}.png")
-            image.save(target, format="PNG", optimize=True)
-            for extension in (".jpg", ".jpeg"):
-                old_path = os.path.join(stored_icons_path, f"{entry_id_int}{extension}")
-                if os.path.exists(old_path):
-                    os.remove(old_path)
-            return True
-        return self._call_on_tk(choose_icon)
+                return {"ok": False, "error": "Save the entry before adding an icon."}
+            try:
+                raw_image = base64.b64decode(image_data, validate=True)
+                if len(raw_image) > 50 * 1024 * 1024:
+                    raise ValueError("Choose an image smaller than 50 MB.")
+                with Image.open(io.BytesIO(raw_image)) as source_image:
+                    source_image.seek(0)
+                    if source_image.width * source_image.height > 40_000_000:
+                        raise ValueError("Choose an image with 40 megapixels or fewer.")
+                    image = ImageOps.exif_transpose(source_image)
+                    image.thumbnail((350, 350), getattr(Image, "Resampling", Image).LANCZOS)
+                    image = image.convert("RGBA")
+                os.makedirs(stored_icons_path, exist_ok=True)
+                target = os.path.join(stored_icons_path, f"{entry_id_int}.png")
+                image.save(target, format="PNG", optimize=True)
+                for extension in (".jpg", ".jpeg"):
+                    old_path = os.path.join(stored_icons_path, f"{entry_id_int}{extension}")
+                    if os.path.exists(old_path):
+                        os.remove(old_path)
+                return {"ok": True, "filename": str(filename or "")[:255]}
+            except Exception as error:
+                return {"ok": False, "error": str(error) or "Could not open this image."}
+        return self._call_on_tk(save_icon)
 
     def generatePassword(self):
         alphabet = string.ascii_letters + string.digits + string.punctuation
@@ -3803,27 +4875,14 @@ class WebViewApi:
         return self._call_on_tk(set_theme)
 
     def openAction(self, action):
-        actions = {
-            "Import": self._app.import_popup,
-            "Export": self._app.export_popup,
-            "Show Sync Key": self._app.reshow_sync_key_display_popup,
-            "Help": self._app.show_help,
-            "About": self._app.show_about,
-            "Settings": self._app.show_settings_popup,
-            "Check for Updates": lambda: self._app.check_for_update(False),
-        }
-        callback = actions.get(str(action))
-        if callback is None:
+        action_name = str(action)
+        if action_name not in ("Import", "Export", "About", "Settings", "Show Sync Key"):
             return {"ok": False, "error": "Unknown action."}
 
         def open_action():
             if not self._app.authenticated:
                 return {"ok": False, "error": "Unlock the vault first."}
-            try:
-                self._app.after(0, callback)
-                return {"ok": True}
-            except Exception as error:
-                return {"ok": False, "error": str(error)}
+            return {"ok": True, "action": action_name}
         return self._call_on_tk(open_action)
 
 
@@ -3856,9 +4915,188 @@ def _load_webview_html():
         with open(image_path, "rb") as image_file:
             encoded = base64.b64encode(image_file.read()).decode("ascii")
         html = html.replace(marker, f'{marker.split("=")[0]}="data:image/png;base64,{encoded}"')
+    compact_icon_path = os.path.join(RESOURCE_DIR, "Icons", "BlackHole_Icon.ico")
+    with open(compact_icon_path, "rb") as icon_file:
+        compact_icon = base64.b64encode(icon_file.read()).decode("ascii")
+    html = html.replace('data-mark="compact-mark"', f'data-mark="data:image/x-icon;base64,{compact_icon}"')
     if 'href="styles.css"' in html or 'src="app.js"' in html:
         raise RuntimeError("The local WebView UI assets could not be embedded.")
     return html
+
+
+def _is_webview_window_maximized(window):
+    native = getattr(window, "native", None)
+    if native is None:
+        return False
+
+    def read_state():
+        from System.Windows.Forms import FormWindowState
+
+        return native.WindowState == FormWindowState.Maximized
+
+    try:
+        if native.InvokeRequired:
+            from System import Boolean, Func, Type
+
+            return bool(native.Invoke(Func[Boolean](read_state)))
+        return bool(read_state())
+    except Exception:
+        return bool(getattr(window, "maximized", False))
+
+
+def _set_webview_window_maximized(window, maximized):
+    """Synchronously set the native WebView form state and report its actual state."""
+    native = getattr(window, "native", None)
+    if native is None:
+        try:
+            (window.maximize if maximized else window.restore)()
+        except Exception:
+            pass
+        return _is_webview_window_maximized(window)
+
+    def apply_state():
+        from System.Windows.Forms import FormWindowState, Screen
+
+        if maximized:
+            native.MaximizedBounds = Screen.FromHandle(native.Handle).WorkingArea
+            native.WindowState = FormWindowState.Maximized
+        else:
+            native.WindowState = FormWindowState.Normal
+        return native.WindowState == FormWindowState.Maximized
+
+    try:
+        from System import Boolean, Func
+
+        if native.InvokeRequired:
+            actual_state = bool(native.Invoke(Func[Boolean](apply_state)))
+        else:
+            actual_state = bool(apply_state())
+        try:
+            window.maximized = actual_state
+        except Exception:
+            pass
+        return actual_state
+    except Exception as error:
+        _bootstrap_log(f"Could not set WebView window maximize state: {error}")
+        try:
+            (window.maximize if maximized else window.restore)()
+        except Exception:
+            pass
+        return _is_webview_window_maximized(window)
+
+
+def _set_webview_maximized_bounds(window):
+    """Keep the frameless WebView inside the active monitor's work area."""
+    native = getattr(window, "native", None)
+    if native is None:
+        return
+
+    def apply_work_area():
+        from System.Windows.Forms import Screen
+
+        native.MaximizedBounds = Screen.FromHandle(native.Handle).WorkingArea
+
+    try:
+        if native.InvokeRequired:
+            from System import Func, Type
+
+            native.Invoke(Func[Type](apply_work_area))
+        else:
+            apply_work_area()
+    except Exception as error:
+        _bootstrap_log(f"Could not set maximized window work area: {error}")
+
+
+def _center_webview_lock_window(window):
+    """Place the compact locked window in the center of its current monitor."""
+    native = getattr(window, "native", None)
+    if native is None:
+        return
+
+    def apply_lock_bounds():
+        from System.Drawing import Point, Size
+        from System.Windows.Forms import FormWindowState, Screen
+
+        native.WindowState = FormWindowState.Normal
+        area = Screen.FromHandle(native.Handle).WorkingArea
+        try:
+            scale = ctypes.windll.user32.GetDpiForWindow(native.Handle.ToInt32()) / 96.0
+        except Exception:
+            scale = 1.0
+        width = round(500 * scale)
+        height = round(560 * scale)
+        native.Size = Size(width, height)
+        native.Location = Point(
+            area.Left + max(0, (area.Width - width) // 2),
+            area.Top + max(0, (area.Height - height) // 2),
+        )
+        try:
+            window.maximized = False
+        except Exception:
+            pass
+
+        _install_webview_window_rounding(native)
+        try:
+            set_corner = ctypes.windll.dwmapi.DwmSetWindowAttribute
+            set_corner.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+            set_corner.restype = ctypes.c_long
+            preference = ctypes.c_int(2)  # DWMWCP_ROUND on Windows 11
+            set_corner(
+                ctypes.c_void_p(native.Handle.ToInt64()),
+                33,  # DWMWA_WINDOW_CORNER_PREFERENCE
+                ctypes.byref(preference),
+                ctypes.sizeof(preference),
+            )
+        except Exception:
+            pass
+
+    try:
+        if native.InvokeRequired:
+            from System import Func, Type
+
+            native.Invoke(Func[Type](apply_lock_bounds))
+        else:
+            apply_lock_bounds()
+    except Exception as error:
+        _bootstrap_log(f"Could not center the locked window: {error}")
+
+
+_rounded_webview_handles = set()
+
+
+def _install_webview_window_rounding(native):
+    """Clip normal frameless windows to rounded corners and refresh on resize."""
+    from System.Windows.Forms import FormWindowState
+
+    hwnd = ctypes.c_void_p(native.Handle.ToInt64())
+    create_region = ctypes.windll.gdi32.CreateRoundRectRgn
+    create_region.argtypes = [ctypes.c_int] * 6
+    create_region.restype = ctypes.c_void_p
+    set_region = ctypes.windll.user32.SetWindowRgn
+    set_region.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    set_region.restype = ctypes.c_int
+    delete_object = ctypes.windll.gdi32.DeleteObject
+    delete_object.argtypes = [ctypes.c_void_p]
+    delete_object.restype = ctypes.c_int
+
+    def update_region(*_):
+        if native.WindowState == FormWindowState.Maximized:
+            set_region(hwnd, None, True)
+            return
+        try:
+            scale = max(1.0, ctypes.windll.user32.GetDpiForWindow(native.Handle.ToInt32()) / 96.0)
+        except Exception:
+            scale = 1.0
+        radius = round(14 * scale)
+        region = create_region(0, 0, native.Width + 1, native.Height + 1, radius * 2, radius * 2)
+        if region and not set_region(hwnd, region, True):
+            delete_object(region)
+
+    handle_value = native.Handle.ToInt64()
+    if handle_value not in _rounded_webview_handles:
+        native.Resize += update_region
+        _rounded_webview_handles.add(handle_value)
+    update_region()
 
 
 if __name__ == "__main__":
@@ -3882,19 +5120,40 @@ if __name__ == "__main__":
     try:
         use_legacy_fallback = False
         start_hidden = "--minimize" in sys.argv and app.settings.get("minimize_to_tray", False)
+        webview.settings["ALLOW_DOWNLOADS"] = True
+        webview_api = WebViewApi(app)
+        app._webview_api = webview_api
         app.webview_window = webview.create_window(
             "Black Hole Password Manager",
             html=_load_webview_html(),
-            js_api=WebViewApi(app),
-            width=1180,
-            height=790,
-            min_size=(720, 540),
+            js_api=webview_api,
+            width=500,
+            height=560,
+            min_size=(420, 440),
             resizable=True,
+            frameless=True,
+            easy_drag=False,
+            maximized=False,
             hidden=start_hidden,
             background_color="#0b1020",
         )
+        def prepare_initial_window():
+            _set_webview_maximized_bounds(app.webview_window)
+            _center_webview_lock_window(app.webview_window)
+
+        app.webview_window.events.before_show += prepare_initial_window
         app.webview_window.events.closing += app._handle_webview_closing
         app.webview_window.events.loaded += lambda: app.after(0, app._mark_webview_loaded)
+        def sync_maximized_state(_event_value):
+            value = _is_webview_window_maximized(app.webview_window)
+            webview_api._is_maximized = value
+            if app.webview_loaded:
+                try:
+                    app.webview_window.run_js(f"window.setWindowMaximized && window.setWindowMaximized({str(value).lower()})")
+                except Exception:
+                    pass
+        app.webview_window.events.maximized += lambda: sync_maximized_state(True)
+        app.webview_window.events.restored += lambda: sync_maximized_state(False)
         app.ui_built = True
         print("Black Hole Password Manager started.")
         webview.start(gui="edgechromium")
