@@ -1301,6 +1301,7 @@ class PasswordManager(ctk.CTk):
         self.conn = sqlite3.connect(self.db_path)
         self.c = self.conn.cursor()
         self.c.execute("PRAGMA secure_delete=ON")
+        self.c.execute("PRAGMA foreign_keys=ON")
         had_passwords_table = self.c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='passwords'"
         ).fetchone() is not None
@@ -1317,6 +1318,22 @@ class PasswordManager(ctk.CTk):
             CREATE TABLE IF NOT EXISTS vault_metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            )
+        ''')
+        self.c.execute('''
+            CREATE TABLE IF NOT EXISTS vault_sections (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                icon TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0
+            )
+        ''')
+        self.c.execute('''
+            CREATE TABLE IF NOT EXISTS section_entries (
+                section_id INTEGER NOT NULL REFERENCES vault_sections(id) ON DELETE CASCADE,
+                entry_id INTEGER NOT NULL REFERENCES passwords(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (section_id, entry_id)
             )
         ''')
         self.c.execute(
@@ -4543,67 +4560,220 @@ class WebViewApi:
 
         return self._call_on_tk(copy_from_tray)
 
-    def getEntries(self, search="", sort="default", offset=0):
+    def getSections(self):
+        def get_sections():
+            if not self._app.authenticated or self._app.c is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            rows = self._app.c.execute(
+                "SELECT s.id, s.name, s.icon, COUNT(se.entry_id) "
+                "FROM vault_sections s LEFT JOIN section_entries se ON se.section_id=s.id "
+                "GROUP BY s.id ORDER BY s.position, s.id"
+            ).fetchall()
+            all_count = self._app.c.execute("SELECT COUNT(*) FROM passwords").fetchone()[0]
+            return {"ok": True, "count": all_count, "sections": [
+                {"id": row[0], "name": row[1], "icon": row[2], "count": row[3]}
+                for row in rows
+            ]}
+        return self._call_on_tk(get_sections)
+
+    def saveSection(self, section):
+        allowed_icons = {
+            "folder", "briefcase", "heart", "globe", "code", "gamepad",
+            "home", "star", "mail", "shopping", "bank", "grid",
+        }
+        if not isinstance(section, dict):
+            return {"ok": False, "error": "Invalid section."}
+        name = str(section.get("name", "")).strip()
+        icon = str(section.get("icon", "folder"))
+        try:
+            section_id = int(section["id"]) if section.get("id") is not None else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid section."}
+        if not name or len(name) > 40 or icon not in allowed_icons:
+            return {"ok": False, "error": "Choose a name up to 40 characters and a supported icon."}
+
+        def save_section():
+            app = self._app
+            if not app.authenticated or app.conn is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            try:
+                if section_id is None:
+                    position = app.c.execute(
+                        "SELECT COALESCE(MAX(position), -1) + 1 FROM vault_sections"
+                    ).fetchone()[0]
+                    app.c.execute(
+                        "INSERT INTO vault_sections (name, icon, position) VALUES (?, ?, ?)",
+                        (name, icon, position),
+                    )
+                    saved_id = app.c.lastrowid
+                else:
+                    updated = app.c.execute(
+                        "UPDATE vault_sections SET name=?, icon=? WHERE id=?",
+                        (name, icon, section_id),
+                    )
+                    if updated.rowcount == 0:
+                        return {"ok": False, "error": "Section not found."}
+                    saved_id = section_id
+                app.conn.commit()
+                return {"ok": True, "section": {"id": saved_id, "name": name, "icon": icon}}
+            except sqlite3.IntegrityError:
+                app.conn.rollback()
+                return {"ok": False, "error": "A section with that name already exists."}
+            except sqlite3.Error:
+                app.conn.rollback()
+                _bootstrap_log("Could not save vault section.")
+                return {"ok": False, "error": "Could not save this section."}
+        return self._call_on_tk(save_section)
+
+    def deleteSection(self, section_id):
+        try:
+            section_id = int(section_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid section."}
+
+        def delete_section():
+            app = self._app
+            if not app.authenticated or app.conn is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            try:
+                if not app.c.execute(
+                    "SELECT 1 FROM vault_sections WHERE id=?", (section_id,)
+                ).fetchone():
+                    return {"ok": False, "error": "Section not found."}
+                app.c.execute("DELETE FROM section_entries WHERE section_id=?", (section_id,))
+                app.c.execute("DELETE FROM vault_sections WHERE id=?", (section_id,))
+                app.conn.commit()
+                return {"ok": True}
+            except sqlite3.Error:
+                app.conn.rollback()
+                _bootstrap_log("Could not delete vault section.")
+                return {"ok": False, "error": "Could not delete this section."}
+        return self._call_on_tk(delete_section)
+
+    def getPinnedOrder(self):
+        def get_pinned_order():
+            app = self._app
+            if not app.authenticated or app.c is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            titles = {
+                row[0]: row[1] or "(No title)"
+                for row in app.c.execute("SELECT id, title FROM passwords").fetchall()
+            }
+            ordered_ids = list(dict.fromkeys(entry_id for entry_id in app.pinned if entry_id in titles))
+            return {"ok": True, "entries": [
+                {"id": entry_id, "title": titles[entry_id]} for entry_id in ordered_ids
+            ]}
+        return self._call_on_tk(get_pinned_order)
+
+    def savePinnedOrder(self, entry_ids):
+        if not isinstance(entry_ids, list) or len(entry_ids) > 100000:
+            return {"ok": False, "error": "Invalid tray order."}
+        try:
+            requested_ids = [int(entry_id) for entry_id in entry_ids]
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid tray order."}
+        if len(set(requested_ids)) != len(requested_ids):
+            return {"ok": False, "error": "Invalid tray order."}
+
+        def save_pinned_order():
+            app = self._app
+            if not app.authenticated or app.c is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            valid_ids = {
+                row[0] for row in app.c.execute("SELECT id FROM passwords").fetchall()
+                if row[0] in app.pinned
+            }
+            if set(requested_ids) != valid_ids:
+                return {"ok": False, "error": "The pinned entries changed. Reopen tray order and try again."}
+            app.pinned = requested_ids
+            app._save_pinned()
+            return {"ok": True}
+        return self._call_on_tk(save_pinned_order)
+
+    def setEntryPinned(self, entry_id, pinned):
+        try:
+            entry_id = int(entry_id)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid entry."}
+        if not isinstance(pinned, bool):
+            return {"ok": False, "error": "Invalid pin state."}
+
+        def set_entry_pinned():
+            app = self._app
+            if not app.authenticated or app.c is None:
+                return {"ok": False, "error": "Unlock the vault first."}
+            if not app.c.execute("SELECT 1 FROM passwords WHERE id=?", (entry_id,)).fetchone():
+                return {"ok": False, "error": "Entry not found."}
+            if bool(pinned):
+                if entry_id not in app.pinned:
+                    app.pinned.append(entry_id)
+            else:
+                app.pinned = [item for item in app.pinned if item != entry_id]
+            app._save_pinned()
+            return {"ok": True, "pinned": bool(pinned)}
+        return self._call_on_tk(set_entry_pinned)
+
+    def getEntries(self, search="", sort="default", offset=0, section_id=None):
         search = str(search or "")[:200].strip().lower()
         sort = sort if sort in ("default", "a-z", "z-a", "custom") else "default"
         try:
             offset = max(0, int(offset))
         except (TypeError, ValueError):
             offset = 0
+        try:
+            section_id = int(section_id) if section_id is not None else None
+        except (TypeError, ValueError):
+            return {"locked": False, "entries": [], "total": 0, "nextOffset": 0, "hasMore": False,
+                    "error": "Invalid section."}
 
         def get_entries():
             app = self._app
             if not app.authenticated or app.c is None or app.fernet is None:
                 return {"locked": True, "entries": [], "total": 0, "nextOffset": 0, "hasMore": False}
             version = app._vault_encryption_version()
-            if not search and sort == "default":
-                total = app.c.execute("SELECT COUNT(*) FROM passwords").fetchone()[0]
-                rows = app.c.execute(
-                    "SELECT id, title, username, notes FROM passwords "
-                    "ORDER BY id DESC LIMIT 100 OFFSET ?", (offset,)
-                ).fetchall()
-            elif not search and sort == "custom":
-                ids = [row[0] for row in app.c.execute("SELECT id FROM passwords").fetchall()]
-                existing = set(ids)
-                order = [entry_id for entry_id in app.custom_order if entry_id in existing]
-                seen = set(order)
-                order.extend(sorted((entry_id for entry_id in existing if entry_id not in seen), reverse=True))
-                total = len(order)
-                page_ids = order[offset:offset + 100]
-                if page_ids:
-                    placeholders = ",".join("?" for _ in page_ids)
-                    row_by_id = {
-                        row[0]: row for row in app.c.execute(
-                            f"SELECT id, title, username, notes FROM passwords WHERE id IN ({placeholders})",
-                            page_ids,
-                        ).fetchall()
-                    }
-                    rows = [row_by_id[entry_id] for entry_id in page_ids if entry_id in row_by_id]
-                else:
-                    rows = []
-            else:
+            if section_id is not None and not app.c.execute(
+                "SELECT 1 FROM vault_sections WHERE id=?", (section_id,)
+            ).fetchone():
+                return {"locked": False, "entries": [], "total": 0, "nextOffset": 0,
+                        "hasMore": False, "error": "Section not found."}
+            if section_id is None:
                 raw_rows = app.c.execute(
                     "SELECT id, title, username, notes FROM passwords"
                 ).fetchall()
-                decoded_rows = []
-                for entry_id, stored_title, stored_username, stored_notes in raw_rows:
-                    title = "" if stored_title is None else str(stored_title)
-                    username = app._decrypt_vault_field(stored_username, version=version) if search else stored_username
-                    if search and search not in title.lower() and search not in username.lower():
-                        continue
-                    decoded_rows.append((entry_id, title, username, stored_notes))
-                if sort == "a-z":
-                    decoded_rows.sort(key=lambda row: (row[1].lower(), row[0]))
-                elif sort == "z-a":
-                    decoded_rows.sort(key=lambda row: (row[1].lower(), row[0]), reverse=True)
-                elif sort == "custom":
+            else:
+                raw_rows = app.c.execute(
+                    "SELECT p.id, p.title, p.username, p.notes FROM passwords p "
+                    "JOIN section_entries se ON se.entry_id=p.id WHERE se.section_id=?",
+                    (section_id,),
+                ).fetchall()
+            decoded_rows = []
+            for entry_id, stored_title, stored_username, stored_notes in raw_rows:
+                title = "" if stored_title is None else str(stored_title)
+                username = (
+                    (app._decrypt_vault_field(stored_username, version=version) or "")
+                    if search else stored_username or ""
+                )
+                if search and search not in title.lower() and search not in username.lower():
+                    continue
+                decoded_rows.append((entry_id, title, username, stored_notes))
+            if sort == "a-z":
+                decoded_rows.sort(key=lambda row: (row[1].lower(), row[0]))
+            elif sort == "z-a":
+                decoded_rows.sort(key=lambda row: (row[1].lower(), row[0]), reverse=True)
+            elif sort == "custom":
+                if section_id is None:
                     order = [entry_id for entry_id in app.custom_order]
-                    rank = {entry_id: index for index, entry_id in enumerate(order)}
-                    decoded_rows.sort(key=lambda row: (rank.get(row[0], len(rank)), -row[0]))
                 else:
-                    decoded_rows.sort(key=lambda row: row[0], reverse=True)
-                total = len(decoded_rows)
-                rows = decoded_rows[offset:offset + 100]
+                    order = [row[0] for row in app.c.execute(
+                        "SELECT entry_id FROM section_entries WHERE section_id=? "
+                        "ORDER BY position, entry_id", (section_id,)
+                    ).fetchall()]
+                rank = {entry_id: index for index, entry_id in enumerate(order)}
+                decoded_rows.sort(key=lambda row: (rank.get(row[0], len(rank)), -row[0]))
+            else:
+                decoded_rows.sort(key=lambda row: row[0], reverse=True)
+            total = len(decoded_rows)
+            rows = decoded_rows[offset:offset + 100]
             try:
                 icon_names = set(os.listdir(stored_icons_path))
             except OSError:
@@ -4640,47 +4810,96 @@ class WebViewApi:
             ).fetchone()
             if not row:
                 raise ValueError("Entry not found.")
+            sections = self._app.c.execute(
+                "SELECT section_id FROM section_entries WHERE entry_id=? ORDER BY section_id",
+                (entry_id_int,),
+            ).fetchall()
             version = self._app._vault_encryption_version()
             title, username, password, notes = self._app._decode_vault_entry_fields(*row, version=version)
             return {"id": entry_id_int, "title": title or "", "username": username or "",
-                    "password": password, "notes": notes or "", "pinned": entry_id_int in self._app.pinned}
+                    "password": password, "notes": notes or "", "pinned": entry_id_int in self._app.pinned,
+                    "sectionIds": [item[0] for item in sections]}
         return self._call_on_tk(get_entry)
 
-    def getCustomOrder(self):
+    def getCustomOrder(self, section_id=None):
+        try:
+            section_id = int(section_id) if section_id is not None else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid section."}
+
         def get_custom_order():
-            if not self._app.authenticated or self._app.c is None:
+            app = self._app
+            if not app.authenticated or app.c is None:
                 raise RuntimeError("Unlock the vault first.")
-            self._app.c.execute("SELECT id, title FROM passwords")
-            rows = self._app.c.fetchall()
+            if section_id is None:
+                rows = app.c.execute("SELECT id, title FROM passwords").fetchall()
+                existing_ids = {row[0] for row in rows}
+                order = [entry_id for entry_id in app.custom_order if entry_id in existing_ids]
+                seen = set(order)
+                order.extend(sorted(existing_ids - seen, reverse=True))
+            else:
+                if not app.c.execute("SELECT 1 FROM vault_sections WHERE id=?", (section_id,)).fetchone():
+                    return {"ok": False, "error": "Section not found."}
+                rows = app.c.execute(
+                    "SELECT p.id, p.title FROM passwords p "
+                    "JOIN section_entries se ON se.entry_id=p.id "
+                    "WHERE se.section_id=? ORDER BY se.position, p.id",
+                    (section_id,),
+                ).fetchall()
+                order = [row[0] for row in rows]
             title_by_id = {row[0]: row[1] or "(No title)" for row in rows}
-            order = []
-            seen = set()
-            for entry_id in self._app.custom_order:
-                if entry_id in title_by_id and entry_id not in seen:
-                    order.append(entry_id)
-                    seen.add(entry_id)
-            order.extend(sorted((entry_id for entry_id in title_by_id if entry_id not in seen), reverse=True))
-            return {"entries": [{"id": entry_id, "title": title_by_id[entry_id]} for entry_id in order]}
+            return {"ok": True, "entries": [
+                {"id": entry_id, "title": title_by_id[entry_id]} for entry_id in order
+            ]}
         return self._call_on_tk(get_custom_order)
 
-    def saveCustomOrder(self, entry_ids):
+    def saveCustomOrder(self, entry_ids, section_id=None):
         if not isinstance(entry_ids, list) or len(entry_ids) > 100000:
             return {"ok": False, "error": "Invalid entry order."}
         try:
             requested_ids = [int(entry_id) for entry_id in entry_ids]
         except (TypeError, ValueError):
             return {"ok": False, "error": "Invalid entry order."}
+        try:
+            section_id = int(section_id) if section_id is not None else None
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid section."}
+        if len(set(requested_ids)) != len(requested_ids):
+            return {"ok": False, "error": "Invalid entry order."}
 
         def save_custom_order():
-            if not self._app.authenticated or self._app.c is None:
+            app = self._app
+            if not app.authenticated or app.c is None:
                 return {"ok": False, "error": "Unlock the vault first."}
-            self._app.c.execute("SELECT id FROM passwords")
-            existing_ids = {row[0] for row in self._app.c.fetchall()}
+            if section_id is None:
+                app.c.execute("SELECT id FROM passwords")
+                existing_ids = {row[0] for row in app.c.fetchall()}
+            else:
+                if not app.c.execute("SELECT 1 FROM vault_sections WHERE id=?", (section_id,)).fetchone():
+                    return {"ok": False, "error": "Section not found."}
+                app.c.execute("SELECT entry_id FROM section_entries WHERE section_id=?", (section_id,))
+                existing_ids = {row[0] for row in app.c.fetchall()}
             if len(requested_ids) != len(existing_ids) or set(requested_ids) != existing_ids:
                 return {"ok": False, "error": "The entry list changed. Reopen the order editor and try again."}
-            self._app.custom_order = requested_ids
-            self._app.order_mode = "custom"
-            self._app._save_order()
+            if section_id is None:
+                app.custom_order = requested_ids
+                app.order_mode = "custom"
+                app._save_order()
+            else:
+                try:
+                    app.conn.execute("BEGIN IMMEDIATE")
+                    app.conn.executemany(
+                        "UPDATE section_entries SET position=? WHERE section_id=? AND entry_id=?",
+                        [(position, section_id, entry_id)
+                         for position, entry_id in enumerate(requested_ids)],
+                    )
+                    app.conn.commit()
+                except sqlite3.Error:
+                    app.conn.rollback()
+                    _bootstrap_log("Could not save section entry order.")
+                    return {"ok": False, "error": "Could not save this section order."}
+                app.order_mode = "custom"
+                app._save_order()
             return {"ok": True}
         return self._call_on_tk(save_custom_order)
 
@@ -4744,38 +4963,75 @@ class WebViewApi:
             entry_id = int(entry["id"]) if entry.get("id") is not None else None
         except (TypeError, ValueError):
             return {"ok": False, "error": "Invalid entry id."}
+        section_ids = entry.get("sectionIds", [])
+        if not isinstance(section_ids, list) or len(section_ids) > 50:
+            return {"ok": False, "error": "Choose no more than 50 sections."}
+        try:
+            section_ids = list(dict.fromkeys(int(section_id) for section_id in section_ids))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid section selection."}
 
         def save_entry():
-            if not self._app.authenticated or self._app.fernet is None:
+            app = self._app
+            if not app.authenticated or app.fernet is None:
                 return {"ok": False, "error": "Unlock the vault first."}
-            version = self._app._vault_encryption_version()
-            encrypted_username = self._app._encrypt_vault_field(username, version=version)
-            encrypted_password = self._app._encrypt_vault_field(password, always=True, version=version)
-            encrypted_notes = self._app._encrypt_vault_field(notes, version=version)
-            if entry_id is None:
-                self._app.c.execute(
-                    "INSERT INTO passwords (title, username, password, notes) VALUES (?, ?, ?, ?)",
-                    (title, encrypted_username, encrypted_password, encrypted_notes),
-                )
-                saved_id = self._app.c.lastrowid
-                if self._app.order_mode == "custom":
-                    self._app.custom_order.append(saved_id)
-            else:
-                exists = self._app.c.execute("SELECT 1 FROM passwords WHERE id=?", (entry_id,)).fetchone()
-                if not exists:
-                    return {"ok": False, "error": "Entry not found."}
-                self._app.c.execute(
-                    "UPDATE passwords SET title=?, username=?, password=?, notes=? WHERE id=?",
-                    (title, encrypted_username, encrypted_password, encrypted_notes, entry_id),
-                )
-                saved_id = entry_id
-            if bool(entry.get("pinned")) and saved_id not in self._app.pinned:
-                self._app.pinned.append(saved_id)
-            elif not bool(entry.get("pinned")) and saved_id in self._app.pinned:
-                self._app.pinned.remove(saved_id)
-            self._app.conn.commit()
-            self._app._save_order()
-            self._app._save_pinned()
+            version = app._vault_encryption_version()
+            encrypted_username = app._encrypt_vault_field(username, version=version)
+            encrypted_password = app._encrypt_vault_field(password, always=True, version=version)
+            encrypted_notes = app._encrypt_vault_field(notes, version=version)
+            existing_sections = {
+                row[0] for row in app.c.execute(
+                    "SELECT id FROM vault_sections"
+                ).fetchall()
+            }
+            if not set(section_ids).issubset(existing_sections):
+                return {"ok": False, "error": "A selected section no longer exists."}
+            try:
+                app.conn.execute("BEGIN IMMEDIATE")
+                if entry_id is None:
+                    app.c.execute(
+                        "INSERT INTO passwords (title, username, password, notes) VALUES (?, ?, ?, ?)",
+                        (title, encrypted_username, encrypted_password, encrypted_notes),
+                    )
+                    saved_id = app.c.lastrowid
+                else:
+                    exists = app.c.execute("SELECT 1 FROM passwords WHERE id=?", (entry_id,)).fetchone()
+                    if not exists:
+                        app.conn.rollback()
+                        return {"ok": False, "error": "Entry not found."}
+                    app.c.execute(
+                        "UPDATE passwords SET title=?, username=?, password=?, notes=? WHERE id=?",
+                        (title, encrypted_username, encrypted_password, encrypted_notes, entry_id),
+                    )
+                    saved_id = entry_id
+                previous_sections = {
+                    row[0] for row in app.c.execute(
+                        "SELECT section_id FROM section_entries WHERE entry_id=?", (saved_id,)
+                    ).fetchall()
+                }
+                removed_sections = previous_sections - set(section_ids)
+                if removed_sections:
+                    app.c.executemany(
+                        "DELETE FROM section_entries WHERE section_id=? AND entry_id=?",
+                        [(section, saved_id) for section in removed_sections],
+                    )
+                for section in set(section_ids) - previous_sections:
+                    position = app.c.execute(
+                        "SELECT COALESCE(MAX(position), -1) + 1 FROM section_entries WHERE section_id=?",
+                        (section,),
+                    ).fetchone()[0]
+                    app.c.execute(
+                        "INSERT INTO section_entries (section_id, entry_id, position) VALUES (?, ?, ?)",
+                        (section, saved_id, position),
+                    )
+                app.conn.commit()
+            except sqlite3.Error:
+                app.conn.rollback()
+                _bootstrap_log("Could not save vault entry or its section assignments.")
+                return {"ok": False, "error": "Could not save this entry."}
+            if entry_id is None and app.order_mode == "custom":
+                app.custom_order.append(saved_id)
+            app._save_order()
             return {"ok": True, "id": saved_id}
         return self._call_on_tk(save_entry)
 

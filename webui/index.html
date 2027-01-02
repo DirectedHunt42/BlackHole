@@ -69,11 +69,13 @@
         <img class="brand-mark" data-brand-mark alt="Black Hole">
       </div>
       <div class="side-divider"></div>
-      <button class="nav-item active" type="button" aria-current="page">
+      <button id="all-entries-button" class="nav-item active" type="button" aria-current="page">
         <svg class="ui-icon nav-glyph" aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg>
         <span>All entries</span>
         <span id="entry-count" class="nav-count">0</span>
       </button>
+      <div class="section-list-heading"><span>My lists</span><button id="add-section-button" class="icon-button" type="button" aria-label="Add list" title="Add list"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button></div>
+      <nav id="custom-sections" class="custom-sections" aria-label="Custom lists"></nav>
       <div class="sidebar-spacer"></div>
       <button id="settings-button" class="nav-item secondary-nav" type="button">
         <svg class="ui-icon nav-glyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.09a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.08a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.72v-.51a2 2 0 0 1 1-1.74l.15-.08a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -108,9 +110,18 @@
       </header>
 
       <div class="main-scroll" id="main-scroll">
+        <div class="mobile-list-control">
+          <label class="select-wrap">
+            <select id="mobile-section-select" aria-label="Choose a list">
+              <option value="all">All entries</option>
+            </select>
+            <svg class="ui-icon select-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg>
+          </label>
+          <button id="mobile-list-action" class="quiet-button" type="button">Add list</button>
+        </div>
         <section class="page-heading">
           <div>
-            <h1>All entries</h1>
+            <h1 id="collection-title">All entries</h1>
             <p class="muted">Your logins, organized and ready when you need them.</p>
           </div>
           <div class="heading-tools">
@@ -165,9 +176,9 @@
       <label for="entry-notes">Notes</label>
       <textarea id="entry-notes" name="notes" rows="4" maxlength="64000" placeholder="Optional details"></textarea>
       <div class="dialog-options">
-        <label class="check-label"><input id="entry-pinned" type="checkbox"><span>Pin to tray</span></label>
-        <button id="icon-button" class="quiet-button icon-upload" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg> Add icon</button>
+      <button id="icon-button" class="quiet-button icon-upload" type="button"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg> Add icon</button>
       </div>
+      <fieldset id="entry-section-fieldset" class="section-assignment"><legend>Lists</legend><div id="entry-sections" class="section-assignment-options"></div></fieldset>
       <p id="entry-error" class="form-error" aria-live="polite"></p>
       <div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button id="save-entry-button" class="primary-button" type="submit">Save entry</button></div>
     </form>
@@ -189,13 +200,31 @@
       </div>
     </div>
   </dialog>
+  <dialog id="section-dialog" class="app-dialog compact-dialog">
+    <form id="section-form" class="dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow">CUSTOM LIST</p><h2 id="section-dialog-title">Create list</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <label for="section-name">List name</label><input id="section-name" maxlength="40" required>
+      <span class="muted section-icon-label">Choose an icon</span><div id="section-icon-options" class="section-icon-options" role="group" aria-label="List icon"></div>
+      <p id="section-error" class="form-error" aria-live="polite"></p>
+      <div class="dialog-actions"><button id="delete-section-button" class="danger-button is-hidden" type="button">Delete list</button><button class="quiet-button dialog-cancel" type="button">Cancel</button><button id="save-section-button" class="primary-button" type="submit">Create list</button></div>
+    </form>
+  </dialog>
+  <dialog id="tray-order-dialog" class="app-dialog order-dialog">
+    <div class="dialog-content">
+      <div class="dialog-heading"><div><p class="eyebrow">SYSTEM TRAY</p><h2>Manage tray order</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+      <p class="muted order-help">Drag a grip to change the order shown in Pinned Accounts.</p>
+      <ol id="tray-order-list" class="order-list draggable-order-list"></ol>
+      <p id="tray-order-error" class="form-error" aria-live="polite"></p>
+      <div class="dialog-actions"><button class="quiet-button dialog-cancel" type="button">Cancel</button><button id="save-tray-order-button" class="primary-button" type="button">Save order</button></div>
+    </div>
+  </dialog>
   <dialog id="settings-dialog" class="app-dialog settings-dialog">
     <div class="dialog-content">
       <div class="dialog-heading"><div><p class="eyebrow">PREFERENCES</p><h2>Settings</h2></div><button class="icon-button dialog-close" type="button" aria-label="Close"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
       <section class="settings-section"><h3>Appearance</h3><label class="setting-row"><span>Theme</span><span class="select-wrap settings-theme-wrap"><select id="settings-theme"><option value="system">System</option><option value="dark">Dark</option><option value="light">Light</option></select><svg class="ui-icon select-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg></span></label></section>
       <section class="settings-section"><h3>Startup</h3><label class="setting-toggle"><span><strong>Launch with Windows</strong><small>Open Black Hole when you sign in.</small></span><input id="setting-launch" type="checkbox"></label><label class="setting-toggle"><span><strong>Minimize to tray</strong><small>Keep the app running when the window closes.</small></span><input id="setting-tray" type="checkbox"></label><label class="setting-toggle"><span><strong>Check for updates on startup</strong><small>Check for a newer release when Black Hole opens.</small></span><input id="setting-updates" type="checkbox"></label></section>
       <section class="settings-section"><h3>Updates</h3><div class="settings-actions"><button id="check-updates-button" class="quiet-button" type="button">Check now</button><button id="open-release-button" class="quiet-button is-hidden" type="button">View latest release</button></div><p id="update-status" class="muted update-status" aria-live="polite"></p></section>
-      <section class="settings-section"><h3>Vault</h3><div class="settings-actions"><button id="settings-sync-key" class="quiet-button" type="button">Show sync key</button><button id="settings-change-password" class="quiet-button" type="button">Change master password</button></div></section>
+      <section class="settings-section"><h3>Vault</h3><div class="settings-actions"><button id="settings-sync-key" class="quiet-button" type="button">Show sync key</button><button id="settings-change-password" class="quiet-button" type="button">Change master password</button><button id="manage-tray-order-button" class="quiet-button" type="button">Manage tray order</button></div></section>
       <section class="settings-section"><h3>Data encryption</h3><p id="encryption-status" class="muted update-status" aria-live="polite"></p><div id="encryption-upgrade-options" class="is-hidden"><label class="setting-toggle"><span><strong>Export a legacy backup first</strong><small>Save a version 1 .singularity copy before conversion.</small></span><input id="backup-before-encryption" type="checkbox" checked></label><button id="settings-encrypt-vault" class="quiet-button" type="button">Encrypt usernames and notes</button></div></section>
       <section class="settings-section danger-section"><h3>Reset</h3><p class="muted">Reset preferences and saved icons. Your vault database is kept.</p><button id="settings-reset" class="danger-button" type="button">Reset app settings</button></section>
       <p id="settings-error" class="form-error" aria-live="polite"></p>

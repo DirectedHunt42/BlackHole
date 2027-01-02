@@ -7,6 +7,8 @@ browser or contact a remote service to access the vault.
 ## Features
 
 - Store passwords, usernames, notes, and optional account icons in a local vault.
+- Organize cards into custom lists with selectable icons and custom ordering.
+- Pin cards to the system tray and choose their tray-menu order.
 - Search and sort entries, copy credentials, and copy pinned passwords from the
   Windows tray.
 - Import spreadsheet data and export vault contents to common document formats.

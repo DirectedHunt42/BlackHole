@@ -1,7 +1,14 @@
 (() => {
   "use strict";
 
-  const state = { initialized: false, locked: true, loading: false, pendingReset: false, hasMore: false, offset: 0, total: 0, icons: new Map(), revealTimers: new Map(), orderItems: [], selectedOrderIndex: -1, vaultPath: "", newVaultDirectory: "", singularityPath: "", importColumns: [], pendingTrayCopy: null };
+  const state = {
+    initialized: false, locked: true, loading: false, pendingReset: false,
+    hasMore: false, offset: 0, total: 0, icons: new Map(), revealTimers: new Map(),
+    orderItems: [], selectedOrderIndex: -1, sections: [], activeSectionId: null,
+    sectionIcon: "folder", trayOrderItems: [], draggingEntryId: null, draggingTrayIndex: -1,
+    vaultPath: "", newVaultDirectory: "", singularityPath: "", importColumns: [],
+    pendingTrayCopy: null,
+  };
   let confirmResolver = null;
   const byId = (id) => document.getElementById(id);
   const grid = byId("entry-grid");
@@ -21,7 +28,21 @@
     notes: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h8"/>',
     edit: '<path d="M12 20h9"/><path d="m16.5 3.5 4 4L8 20l-5 1 1-5z"/>',
     trash: '<path d="M3 6h18M8 6V4h8v2m3 0-1 15H6L5 6m4 4v7m6-7v7"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 10h18"/>',
+    briefcase: '<rect x="3" y="7" width="18" height="14" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m-13 5h18m-11 0v2h4v-2"/>',
+    heart: '<path d="M20.8 8.6c0 5.2-8.8 11-8.8 11S3.2 13.8 3.2 8.6A4.6 4.6 0 0 1 12 6.3a4.6 4.6 0 0 1 8.8 2.3Z"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18m0-18a15 15 0 0 0 0 18"/>',
+    code: '<path d="m8 8-4 4 4 4m8-8 4 4-4 4m-3-11-2 14"/>',
+    gamepad: '<path d="M6 9h12a4 4 0 0 1 3.8 5l-1 3a2 2 0 0 1-3.3 1l-2.2-2H8.7l-2.2 2a2 2 0 0 1-3.3-1l-1-3A4 4 0 0 1 6 9Z"/><path d="M7 12v4m-2-2h4m7-1h.01M18 15h.01"/>',
+    home: '<path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-6v-7h-4v7H4a1 1 0 0 1-1-1z"/>',
+    star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/>',
+    mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>',
+    shopping: '<path d="M5 8h14l1 13H4L5 8Zm3 0a4 4 0 0 1 8 0"/>',
+    bank: '<path d="m3 9 9-6 9 6M4 10h16M6 10v9m4-9v9m4-9v9m4-9v9M3 21h18"/>',
+    grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+    grip: '<circle cx="9" cy="5" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="19" r="1"/>',
   };
+  const sectionIconNames = ["folder", "briefcase", "heart", "globe", "code", "gamepad", "home", "star", "mail", "shopping", "bank", "grid"];
 
   function svgIcon(name, className = "ui-icon") {
     const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -97,6 +118,7 @@
     byId("import-master-password").value = "";
     try { setWindowMaximized(await apiCall("maximizeWindow")); } catch (_) {}
     setLocked(false);
+    await refreshSections();
     await refreshEntries(true);
   }
 
@@ -131,6 +153,9 @@
     state.pendingReset = false;
     state.orderItems = [];
     state.selectedOrderIndex = -1;
+    state.sections = [];
+    state.activeSectionId = null;
+    state.trayOrderItems = [];
     state.pendingTrayCopy = null;
     byId("lock-brand-logo").classList.remove("is-hidden");
     byId("lock-entry-icon").classList.add("is-hidden");
@@ -140,6 +165,10 @@
     confirmResolver = null;
     grid.replaceChildren();
     byId("entry-count").textContent = "0";
+    byId("custom-sections").replaceChildren();
+    byId("all-entries-button").classList.add("active");
+    byId("all-entries-button").setAttribute("aria-current", "page");
+    byId("collection-title").textContent = "All entries";
     searchInput.value = "";
     byId("order-list").replaceChildren();
     byId("notes-title").textContent = "";
@@ -157,7 +186,8 @@
     const orderDialog = byId("order-dialog");
     if (orderDialog.open) orderDialog.close();
     for (const id of ["settings-dialog", "sync-key-dialog", "change-password-dialog", "reset-dialog",
-      "about-dialog", "import-dialog", "column-map-dialog", "export-dialog", "singularity-dialog", "confirm-dialog"]) {
+      "about-dialog", "import-dialog", "column-map-dialog", "export-dialog", "singularity-dialog",
+      "section-dialog", "tray-order-dialog", "confirm-dialog"]) {
       const dialog = byId(id);
       if (dialog.open) dialog.close();
     }
@@ -192,7 +222,10 @@
         byId("import-vault-form").classList.add("is-hidden");
         setLocked(status.locked);
         if (!status.locked) setWindowMaximized(await apiCall("maximizeWindow"));
-        if (!status.locked) await refreshEntries(true);
+        if (!status.locked) {
+          await refreshSections();
+          await refreshEntries(true);
+        }
         apiCall("getSettings").then((settings) => {
           if (settings.checkUpdates) checkForUpdates(false);
         }).catch(() => {});
@@ -224,7 +257,15 @@
     byId("loading-state").classList.remove("is-hidden");
     hideEmptyState();
     try {
-      const result = await apiCall("getEntries", searchInput.value.trim(), sortSelect.value, state.offset);
+      if (reset && sortSelect.value === "custom") {
+        const order = await apiCall("getCustomOrder", state.activeSectionId);
+        if (!order.ok) throw new Error(order.error || "Could not load the custom order.");
+        state.orderItems = order.entries || [];
+      }
+      const result = await apiCall(
+        "getEntries", searchInput.value.trim(), sortSelect.value, state.offset, state.activeSectionId,
+      );
+      if (result.error) throw new Error(result.error);
       if (state.locked && !result.locked) return;
       if (result.locked) {
         setLocked(true);
@@ -234,10 +275,14 @@
       state.total = result.total;
       state.offset = result.nextOffset;
       state.hasMore = result.hasMore;
-      byId("entry-count").textContent = String(result.total);
       if (reset && result.total === 0) {
-        byId("empty-title").textContent = searchInput.value.trim() ? "No matching entries" : "Your vault is empty";
-        byId("empty-copy").textContent = searchInput.value.trim() ? "Try another name or clear your search." : "Add your first login and keep it close at hand.";
+        const activeSection = state.sections.find((section) => section.id === state.activeSectionId);
+        byId("empty-title").textContent = searchInput.value.trim()
+          ? "No matching entries"
+          : activeSection ? `No cards in ${activeSection.name}` : "Your vault is empty";
+        byId("empty-copy").textContent = searchInput.value.trim()
+          ? "Try another name or clear your search."
+          : activeSection ? "Add a password card here or assign existing cards to this list." : "Add your first login and keep it close at hand.";
         byId("empty-add-button").classList.toggle("is-hidden", Boolean(searchInput.value.trim()));
         byId("empty-state").classList.remove("is-hidden");
       } else {
@@ -287,6 +332,180 @@
     grid.append(fragment);
   }
 
+  async function refreshSections() {
+    const result = await apiCall("getSections");
+    if (!result.ok) throw new Error(result.error || "Could not load lists.");
+    state.sections = result.sections || [];
+    byId("entry-count").textContent = String(result.count || 0);
+    if (state.activeSectionId !== null && !state.sections.some((section) => section.id === state.activeSectionId)) {
+      state.activeSectionId = null;
+    }
+    renderSections();
+  }
+
+  function renderSections() {
+    const nav = byId("custom-sections");
+    nav.replaceChildren();
+    const mobileSelect = byId("mobile-section-select");
+    mobileSelect.replaceChildren();
+    const allOption = document.createElement("option");
+    allOption.value = "all";
+    allOption.textContent = "All entries";
+    mobileSelect.append(allOption);
+    const allButton = byId("all-entries-button");
+    allButton.classList.toggle("active", state.activeSectionId === null);
+    if (state.activeSectionId === null) allButton.setAttribute("aria-current", "page");
+    else allButton.removeAttribute("aria-current");
+    for (const section of state.sections) {
+      const option = document.createElement("option");
+      option.value = String(section.id);
+      option.textContent = section.name;
+      mobileSelect.append(option);
+      const row = document.createElement("div");
+      row.className = "section-nav-row";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = `nav-item section-nav-button${state.activeSectionId === section.id ? " active" : ""}`;
+      button.setAttribute("aria-current", state.activeSectionId === section.id ? "page" : "false");
+      button.append(svgIcon(section.icon, "ui-icon nav-glyph"));
+      const label = document.createElement("span");
+      label.textContent = section.name;
+      const count = document.createElement("span");
+      count.className = "nav-count";
+      count.textContent = String(section.count);
+      button.append(label, count);
+      button.addEventListener("click", () => selectSection(section.id));
+      const edit = makeButton("", "icon-button section-edit-button", () => openSectionDialog(section), `Edit ${section.name}`);
+      edit.setAttribute("aria-label", `Edit ${section.name}`);
+      edit.append(svgIcon("edit"));
+      row.append(button, edit);
+      nav.append(row);
+    }
+    const activeSection = state.sections.find((section) => section.id === state.activeSectionId);
+    mobileSelect.value = activeSection ? String(activeSection.id) : "all";
+    byId("collection-title").textContent = activeSection ? activeSection.name : "All entries";
+    const mobileAction = byId("mobile-list-action");
+    mobileAction.textContent = activeSection ? "Edit list" : "Add list";
+    mobileAction.setAttribute("aria-label", activeSection ? `Edit ${activeSection.name}` : "Add list");
+  }
+
+  async function selectSection(sectionId) {
+    state.activeSectionId = sectionId;
+    renderSections();
+    mainScroll.scrollTop = 0;
+    await refreshEntries(true);
+  }
+
+  function renderSectionIconChoices(selectedIcon = "folder") {
+    const options = byId("section-icon-options");
+    options.replaceChildren();
+    for (const iconName of sectionIconNames) {
+      const choice = document.createElement("button");
+      choice.type = "button";
+      choice.className = "section-icon-choice";
+      choice.dataset.icon = iconName;
+      choice.title = iconName[0].toUpperCase() + iconName.slice(1);
+      choice.setAttribute("aria-label", choice.title);
+      choice.setAttribute("aria-pressed", String(iconName === selectedIcon));
+      choice.append(svgIcon(iconName));
+      choice.addEventListener("click", () => {
+        state.sectionIcon = iconName;
+        renderSectionIconChoices(iconName);
+      });
+      options.append(choice);
+    }
+  }
+
+  function openSectionDialog(section = null) {
+    const form = byId("section-form");
+    form.reset();
+    form.dataset.sectionId = section ? String(section.id) : "";
+    byId("section-dialog-title").textContent = section ? "Edit list" : "Create list";
+    byId("save-section-button").textContent = section ? "Save changes" : "Create list";
+    byId("delete-section-button").classList.toggle("is-hidden", !section);
+    byId("section-error").textContent = "";
+    byId("section-name").value = section ? section.name : "";
+    state.sectionIcon = section ? section.icon : "folder";
+    renderSectionIconChoices(state.sectionIcon);
+    byId("section-dialog").showModal();
+    byId("section-name").focus();
+  }
+
+  function renderEntrySectionOptions(selectedIds = []) {
+    const fieldset = byId("entry-section-fieldset");
+    const options = byId("entry-sections");
+    options.replaceChildren();
+    fieldset.classList.toggle("is-hidden", state.sections.length === 0);
+    for (const section of state.sections) {
+      const label = document.createElement("label");
+      label.className = "section-assignment-option";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = String(section.id);
+      checkbox.checked = selectedIds.includes(section.id);
+      const name = document.createElement("span");
+      name.textContent = section.name;
+      label.append(checkbox, name);
+      options.append(label);
+    }
+  }
+
+  function bindCardDrag(grip, card) {
+    grip.addEventListener("dragstart", (event) => {
+      if (sortSelect.value !== "custom") {
+        event.preventDefault();
+        return;
+      }
+      state.draggingEntryId = Number(card.dataset.entryId);
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", String(state.draggingEntryId));
+      card.classList.add("is-dragging");
+    });
+    card.addEventListener("dragover", (event) => {
+      if (state.draggingEntryId === null || Number(card.dataset.entryId) === state.draggingEntryId) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      card.classList.add("drag-target");
+    });
+    card.addEventListener("dragleave", (event) => {
+      if (!card.contains(event.relatedTarget)) card.classList.remove("drag-target");
+    });
+    card.addEventListener("drop", async (event) => {
+      event.preventDefault();
+      card.classList.remove("drag-target");
+      const from = state.draggingEntryId;
+      state.draggingEntryId = null;
+      if (from !== null) await moveEntryTo(from, Number(card.dataset.entryId));
+    });
+    grip.addEventListener("dragend", () => {
+      state.draggingEntryId = null;
+      document.querySelectorAll(".entry-card.is-dragging, .entry-card.drag-target").forEach((item) => {
+        item.classList.remove("is-dragging", "drag-target");
+      });
+    });
+  }
+
+  async function moveEntryTo(entryId, targetId) {
+    const from = state.orderItems.findIndex((entry) => entry.id === entryId);
+    const to = state.orderItems.findIndex((entry) => entry.id === targetId);
+    if (from < 0 || to < 0 || from === to) return;
+    const previousOrder = [...state.orderItems];
+    const [moved] = state.orderItems.splice(from, 1);
+    state.orderItems.splice(to, 0, moved);
+    try {
+      const result = await apiCall(
+        "saveCustomOrder", state.orderItems.map((entry) => entry.id), state.activeSectionId,
+      );
+      if (state.locked) return;
+      if (!result.ok) throw new Error(result.error || "Could not save this order.");
+      await refreshEntries(true);
+    } catch (error) {
+      state.orderItems = previousOrder;
+      toast(error.message || "Could not save this order.", true);
+      await refreshEntries(true);
+    }
+  }
+
   function createEntryCard(entry) {
     const card = document.createElement("article");
     card.className = "entry-card";
@@ -294,6 +513,16 @@
 
     const heading = document.createElement("div");
     heading.className = "card-heading";
+    const grip = document.createElement("button");
+    grip.type = "button";
+    grip.className = `card-grip${sortSelect.value === "custom" ? "" : " is-hidden"}`;
+    grip.draggable = sortSelect.value === "custom";
+    grip.title = "Drag to reorder";
+    grip.setAttribute("aria-label", `Drag ${entry.title || "entry"} to reorder`);
+    grip.append(svgIcon("grip"));
+    bindCardDrag(grip, card);
+    heading.append(grip);
+
     const icon = document.createElement("div");
     icon.className = "entry-icon";
     icon.append(svgIcon("key", "entry-fallback-icon"));
@@ -313,13 +542,28 @@
     titleBlock.append(title, subtitle);
     heading.append(icon, titleBlock);
 
-    if (entry.pinned) {
-      const pin = document.createElement("span");
-      pin.className = "pin-mark";
-      pin.append(svgIcon("pin", "ui-icon pin-icon"));
-      pin.title = "Pinned to tray";
-      heading.append(pin);
-    }
+    const pin = document.createElement("button");
+    pin.type = "button";
+    pin.className = `card-pin-button${entry.pinned ? " is-pinned" : ""}`;
+    pin.title = entry.pinned ? "Unpin from tray" : "Pin to tray";
+    pin.setAttribute("aria-label", pin.title);
+    pin.setAttribute("aria-pressed", String(Boolean(entry.pinned)));
+    pin.append(svgIcon("pin"));
+    pin.addEventListener("click", async () => {
+      pin.disabled = true;
+      try {
+        const result = await apiCall("setEntryPinned", entry.id, !entry.pinned);
+        if (state.locked) return;
+        if (!result.ok) throw new Error(result.error || "Could not update tray pin.");
+        entry.pinned = result.pinned;
+        pin.classList.toggle("is-pinned", entry.pinned);
+        pin.title = entry.pinned ? "Unpin from tray" : "Pin to tray";
+        pin.setAttribute("aria-label", pin.title);
+        pin.setAttribute("aria-pressed", String(entry.pinned));
+      } catch (error) { toast(error.message || "Could not update tray pin.", true); }
+      finally { pin.disabled = false; }
+    });
+    heading.append(pin);
     card.append(heading);
 
     const divider = document.createElement("div");
@@ -419,6 +663,7 @@
         await apiCall("deleteEntry", entry.id);
         if (state.locked) return;
         toast("Entry deleted.");
+        await refreshSections();
         await refreshEntries(true);
       } catch (error) { toast(error.message, true); }
     });
@@ -462,6 +707,9 @@
     byId("icon-button").disabled = !id;
     byId("icon-button").title = id ? "Choose and convert an image icon" : "Save the entry first to add an icon";
     entryForm.dataset.entryId = id ? String(id) : "";
+    renderEntrySectionOptions(
+      id ? [] : state.activeSectionId === null ? [] : [state.activeSectionId],
+    );
     if (id) {
       try {
         const entry = await apiCall("getEntry", id);
@@ -470,7 +718,7 @@
         byId("entry-username").value = entry.username || "";
         byId("entry-password").value = entry.password || "";
         byId("entry-notes").value = entry.notes || "";
-        byId("entry-pinned").checked = Boolean(entry.pinned);
+        renderEntrySectionOptions(entry.sectionIds || []);
         updateStrength();
       } catch (error) { toast(error.message, true); return; }
     } else {
@@ -501,8 +749,9 @@
   async function openOrderDialog() {
     byId("order-error").textContent = "";
     try {
-      const result = await apiCall("getCustomOrder");
+      const result = await apiCall("getCustomOrder", state.activeSectionId);
       if (state.locked) return;
+      if (!result.ok) throw new Error(result.error || "Could not load the entry order.");
       state.orderItems = result.entries || [];
       state.selectedOrderIndex = state.orderItems.length ? 0 : -1;
       renderOrderList();
@@ -529,7 +778,7 @@
     button.disabled = true;
     try {
       const ids = state.orderItems.map((entry) => entry.id);
-      const result = await apiCall("saveCustomOrder", ids);
+      const result = await apiCall("saveCustomOrder", ids, state.activeSectionId);
       if (state.locked) return;
       if (!result.ok) throw new Error(result.error || "Could not save this order.");
       sortSelect.value = "custom";
@@ -541,6 +790,89 @@
     } finally {
       button.disabled = false;
     }
+  }
+
+  function renderTrayOrder() {
+    const list = byId("tray-order-list");
+    list.replaceChildren();
+    state.trayOrderItems.forEach((entry, index) => {
+      const item = document.createElement("li");
+      item.className = "draggable-order-item";
+      item.dataset.orderIndex = String(index);
+      const grip = document.createElement("button");
+      grip.type = "button";
+      grip.className = "order-grip";
+      grip.draggable = true;
+      grip.title = "Drag to reorder";
+      grip.setAttribute("aria-label", `Drag ${entry.title} to reorder`);
+      grip.append(svgIcon("grip"));
+      grip.addEventListener("dragstart", (event) => {
+        state.draggingTrayIndex = index;
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", String(index));
+        item.classList.add("is-dragging");
+      });
+      grip.addEventListener("dragend", () => {
+        state.draggingTrayIndex = -1;
+        list.querySelectorAll(".is-dragging, .drag-target").forEach((row) => {
+          row.classList.remove("is-dragging", "drag-target");
+        });
+      });
+      item.addEventListener("dragover", (event) => {
+        if (state.draggingTrayIndex < 0 || state.draggingTrayIndex === index) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        item.classList.add("drag-target");
+      });
+      item.addEventListener("dragleave", (event) => {
+        if (!item.contains(event.relatedTarget)) item.classList.remove("drag-target");
+      });
+      item.addEventListener("drop", (event) => {
+        event.preventDefault();
+        item.classList.remove("drag-target");
+        const from = state.draggingTrayIndex;
+        state.draggingTrayIndex = -1;
+        if (from < 0 || from === index) return;
+        const [moved] = state.trayOrderItems.splice(from, 1);
+        state.trayOrderItems.splice(index, 0, moved);
+        renderTrayOrder();
+      });
+      const label = document.createElement("span");
+      label.className = "order-item";
+      label.textContent = `${index + 1}. ${entry.title}`;
+      item.append(grip, label);
+      list.append(item);
+    });
+    byId("save-tray-order-button").disabled = state.trayOrderItems.length === 0;
+  }
+
+  async function openTrayOrderDialog() {
+    byId("tray-order-error").textContent = "";
+    try {
+      const result = await apiCall("getPinnedOrder");
+      if (state.locked) return;
+      if (!result.ok) throw new Error(result.error || "Could not load pinned entries.");
+      state.trayOrderItems = result.entries || [];
+      renderTrayOrder();
+      byId("tray-order-dialog").showModal();
+    } catch (error) {
+      toast(error.message || "Could not load the tray order.", true);
+    }
+  }
+
+  async function saveTrayOrder() {
+    const button = byId("save-tray-order-button");
+    button.disabled = true;
+    byId("tray-order-error").textContent = "";
+    try {
+      const result = await apiCall("savePinnedOrder", state.trayOrderItems.map((entry) => entry.id));
+      if (state.locked) return;
+      if (!result.ok) throw new Error(result.error || "Could not save the tray order.");
+      byId("tray-order-dialog").close();
+      toast("Tray order saved.");
+    } catch (error) {
+      byId("tray-order-error").textContent = error.message || "Could not save the tray order.";
+    } finally { button.disabled = state.trayOrderItems.length === 0; }
   }
 
   function updateStrength() {
@@ -571,7 +903,8 @@
       username: byId("entry-username").value,
       password: byId("entry-password").value,
       notes: byId("entry-notes").value,
-      pinned: byId("entry-pinned").checked,
+      sectionIds: [...byId("entry-sections").querySelectorAll('input[type="checkbox"]:checked')]
+        .map((checkbox) => Number(checkbox.value)),
     };
     byId("save-entry-button").disabled = true;
     try {
@@ -580,6 +913,7 @@
       if (!result.ok) throw new Error(result.error || "Could not save this entry.");
       entryDialog.close();
       toast(entryId ? "Entry updated." : "Entry saved.");
+      await refreshSections();
       await refreshEntries(true);
     } catch (error) {
       byId("entry-error").textContent = error.message || "Could not save this entry.";
@@ -829,11 +1163,65 @@
     });
     byId("add-button").addEventListener("click", () => openEntryDialog());
     byId("empty-add-button").addEventListener("click", () => openEntryDialog());
+    byId("all-entries-button").addEventListener("click", () => selectSection(null));
+    byId("add-section-button").addEventListener("click", () => openSectionDialog());
+    byId("mobile-section-select").addEventListener("change", (event) => {
+      const value = event.currentTarget.value;
+      selectSection(value === "all" ? null : Number(value));
+    });
+    byId("mobile-list-action").addEventListener("click", () => {
+      const section = state.sections.find((item) => item.id === state.activeSectionId);
+      openSectionDialog(section || null);
+    });
+    byId("section-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = byId("save-section-button");
+      button.disabled = true;
+      byId("section-error").textContent = "";
+      const id = byId("section-form").dataset.sectionId;
+      try {
+        const result = await apiCall("saveSection", {
+          id: id ? Number(id) : null,
+          name: byId("section-name").value.trim(),
+          icon: state.sectionIcon,
+        });
+        if (state.locked) return;
+        if (!result.ok) throw new Error(result.error || "Could not save this list.");
+        if (!id) state.activeSectionId = result.section.id;
+        await refreshSections();
+        byId("section-dialog").close();
+        await refreshEntries(true);
+      } catch (error) {
+        byId("section-error").textContent = error.message || "Could not save this list.";
+      } finally { button.disabled = false; }
+    });
+    byId("delete-section-button").addEventListener("click", async () => {
+      const id = Number(byId("section-form").dataset.sectionId);
+      const section = state.sections.find((item) => item.id === id);
+      const accepted = await confirmAction(
+        "Delete this list?",
+        `${section ? section.name : "This list"} will be removed. Its password cards will stay in All Entries and in any other lists.`,
+        "Delete list",
+      );
+      if (!accepted) return;
+      try {
+        const result = await apiCall("deleteSection", id);
+        if (!result.ok) throw new Error(result.error || "Could not delete this list.");
+        if (state.activeSectionId === id) state.activeSectionId = null;
+        byId("section-dialog").close();
+        await refreshSections();
+        await refreshEntries(true);
+      } catch (error) {
+        byId("section-error").textContent = error.message || "Could not delete this list.";
+      }
+    });
     byId("edit-order-button").addEventListener("click", openOrderDialog);
     byId("order-up-button").addEventListener("click", () => moveSelectedOrderItem(-1));
     byId("order-down-button").addEventListener("click", () => moveSelectedOrderItem(1));
     byId("save-order-button").addEventListener("click", saveCustomOrder);
     byId("settings-button").addEventListener("click", () => openAction("Settings"));
+    byId("manage-tray-order-button").addEventListener("click", openTrayOrderDialog);
+    byId("save-tray-order-button").addEventListener("click", saveTrayOrder);
     byId("review-encryption-button").addEventListener("click", () => openAction("Settings"));
     byId("more-button").addEventListener("click", () => {
       const menu = byId("more-menu");
