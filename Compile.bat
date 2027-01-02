@@ -65,7 +65,7 @@ py -m PyInstaller --noconfirm --onefile --windowed --clean ^
     --hidden-import=win32event ^
     --hidden-import=win32api ^
     --hidden-import=winerror ^
-    --distpath "%SCRIPT_DIR%" ^
+    --distpath "%SCRIPT_DIR:~0,-1%" ^
     --workpath "%LOG_DIR%\build\BlackHole" ^
     --specpath "%LOG_DIR%" ^
     "%SCRIPT_DIR%BlackHole.py"
